@@ -1,0 +1,61 @@
+{
+  "ZeroTrace": {
+    "entityTypes": {
+      "Kiosk": {},
+      "User": {},
+      "PrintSession": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "max_prints": {
+              "type": "Long",
+              "required": true
+            },
+            "print_count": {
+              "type": "Long",
+              "required": true
+            },
+            "owner_approved": {
+              "type": "Boolean",
+              "required": true
+            },
+            "failed_attempts": {
+              "type": "Long",
+              "required": true
+            },
+            "max_attempts": {
+              "type": "Long",
+              "required": true
+            },
+            "expires_at": {
+              "type": "Long",
+              "required": true
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "PickupPrintJob": {
+        "appliesTo": {
+          "principalTypes": [
+            "Kiosk",
+            "User"
+          ],
+          "resourceTypes": [
+            "PrintSession"
+          ],
+          "context": {
+            "type": "Record",
+            "attributes": {
+              "now": {
+                "type": "Long",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
