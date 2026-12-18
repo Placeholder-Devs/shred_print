@@ -46,6 +46,18 @@ class VaultApiClientTest {
     @Volatile
     private var lastEphemeralPresignBody: VaultApiClient.PresignEphemeralRequest? = null
 
+    @Volatile
+    private var lastApproveAuthHeader: String? = null
+
+    @Volatile
+    private var lastApproveBody: VaultApiClient.ApproveSessionRequest? = null
+
+    @Volatile
+    private var lastDenyAuthHeader: String? = null
+
+    @Volatile
+    private var lastDenyBody: VaultApiClient.DenySessionRequest? = null
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -103,6 +115,40 @@ class VaultApiClientTest {
                             key = key,
                             operation = "PUT",
                             expires_in = 120
+                        )
+                        MockResponse().setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(gson.toJson(resp))
+                    }
+
+                    path.startsWith("/v1/sessions/") && path.endsWith("/approve") && request.method == "POST" -> {
+                        lastApproveAuthHeader = request.getHeader("Authorization")
+                        lastApproveBody = gson.fromJson(
+                            request.body.readUtf8(),
+                            VaultApiClient.ApproveSessionRequest::class.java
+                        )
+                        val sid = path.removePrefix("/v1/sessions/").removeSuffix("/approve")
+                        val resp = VaultApiClient.ApproveSessionResponse(
+                            session_id = sid,
+                            status = "APPROVED",
+                            owner_approved = true
+                        )
+                        MockResponse().setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(gson.toJson(resp))
+                    }
+
+                    path.startsWith("/v1/sessions/") && path.endsWith("/deny") && request.method == "POST" -> {
+                        lastDenyAuthHeader = request.getHeader("Authorization")
+                        lastDenyBody = gson.fromJson(
+                            request.body.readUtf8(),
+                            VaultApiClient.DenySessionRequest::class.java
+                        )
+                        val sid = path.removePrefix("/v1/sessions/").removeSuffix("/deny")
+                        val resp = VaultApiClient.DenySessionResponse(
+                            session_id = sid,
+                            status = "DENIED",
+                            owner_approved = false
                         )
                         MockResponse().setResponseCode(200)
                             .addHeader("Content-Type", "application/json")
@@ -265,5 +311,36 @@ class VaultApiClientTest {
         )
         assertTrue(result.putStatusCode in 200..299)
         println("LIVE_PRINT_PASS_CODE=${result.code} KEY=${result.ephemeralKey}")
+    }
+
+    @Test
+    fun approveAndDenySessionSendBearerIdTokenAndOwnerId() {
+        val client = VaultApiClient(server.url("/").toString())
+        val auth = VaultApiClient.AuthConfig(
+            useDevAuthHeader = false,
+            jwtToken = "id-token-xyz"
+        )
+
+        val approveResp = client.approveSession(
+            sessionId = "sess-123",
+            request = VaultApiClient.ApproveSessionRequest(owner_id = "sub-owner-1"),
+            auth = auth
+        )
+        assertEquals("sess-123", approveResp.session_id)
+        assertEquals("APPROVED", approveResp.status)
+        assertTrue(approveResp.owner_approved)
+        assertEquals("Bearer id-token-xyz", lastApproveAuthHeader)
+        assertEquals("sub-owner-1", lastApproveBody?.owner_id)
+
+        val denyResp = client.denySession(
+            sessionId = "sess-123",
+            request = VaultApiClient.DenySessionRequest(owner_id = "sub-owner-1"),
+            auth = auth
+        )
+        assertEquals("sess-123", denyResp.session_id)
+        assertEquals("DENIED", denyResp.status)
+        assertEquals(false, denyResp.owner_approved)
+        assertEquals("Bearer id-token-xyz", lastDenyAuthHeader)
+        assertEquals("sub-owner-1", lastDenyBody?.owner_id)
     }
 }

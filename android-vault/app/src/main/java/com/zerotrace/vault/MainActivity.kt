@@ -16,6 +16,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
+import com.zerotrace.vault.crypto.KeyWrap
 import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
 import com.zerotrace.vault.ui.PrinterPolicy
@@ -332,13 +333,97 @@ class MainActivity : AppCompatActivity() {
         event: OwnerWebSocketClient.KioskPubkeyEvent,
         dialog: AlertDialog
     ) {
-        dialog.dismiss()
-        appendStatus("Approve tapped for ${event.printerName}.")
+        val session = activeSession
+        val pass = pendingPass
+        val sessionId = pendingSessionId
+        val wsClient = ownerWsClient
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+
+        if (session == null || pass == null || sessionId == null || wsClient == null || apiBaseUrl.isEmpty()) {
+            dialog.dismiss()
+            appendStatus("Approve failed: missing active session or print pass.")
+            return
+        }
+
+        appendStatus("Approving print pass and relaying wrapped key...")
+        executor.execute {
+            try {
+                val authConfig = VaultApiClient.AuthConfig(
+                    useDevAuthHeader = session.isDevAuth,
+                    devUserId = if (session.isDevAuth) session.userId else null,
+                    jwtToken = session.idToken ?: session.accessToken
+                )
+                VaultApiClient(baseUrl = apiBaseUrl).approveSession(
+                    sessionId = sessionId,
+                    request = VaultApiClient.ApproveSessionRequest(owner_id = session.userId),
+                    auth = authConfig
+                )
+                val wrappedKeyB64 = KeyWrap.wrapToBase64(event.pkKioskB64, pass.key, sessionId)
+                val sent = wsClient.sendKeyRelay(wrappedKeyB64)
+                if (!sent) {
+                    throw IllegalStateException("WebSocket is not connected; unable to send key-relay.")
+                }
+                pass.wipeAll()
+                runOnUiThread {
+                    pendingPass = null
+                    approveDialog = null
+                    dialog.dismiss()
+                    appendStatus(
+                        "Approved print for ${event.printerName} and relayed KWRAP-v1 key. " +
+                            "K_doc wiped from memory. Waiting for kiosk wipe attestation..."
+                    )
+                }
+            } catch (e: Exception) {
+                pass.wipeAll()
+                runOnUiThread {
+                    pendingPass = null
+                    approveDialog = null
+                    dialog.dismiss()
+                    appendStatus("Approve failed: ${e.message}. K_doc wiped.")
+                }
+            }
+        }
     }
 
     private fun handleDenyPrint(dialog: AlertDialog) {
+        val session = activeSession
+        val sessionId = pendingSessionId
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+
+        // Wipe K_doc immediately before network call.
+        pendingPass?.wipeAll()
+        pendingPass = null
+        approveDialog = null
         dialog.dismiss()
-        appendStatus("Deny tapped.")
+        appendStatus("Denying print pass and wiping K_doc...")
+
+        executor.execute {
+            var denyError: String? = null
+            if (session != null && sessionId != null && apiBaseUrl.isNotEmpty()) {
+                try {
+                    val authConfig = VaultApiClient.AuthConfig(
+                        useDevAuthHeader = session.isDevAuth,
+                        devUserId = if (session.isDevAuth) session.userId else null,
+                        jwtToken = session.idToken ?: session.accessToken
+                    )
+                    VaultApiClient(baseUrl = apiBaseUrl).denySession(
+                        sessionId = sessionId,
+                        request = VaultApiClient.DenySessionRequest(owner_id = session.userId),
+                        auth = authConfig
+                    )
+                } catch (e: Exception) {
+                    denyError = e.message
+                }
+            }
+            runOnUiThread {
+                clearPendingPass()
+                if (denyError == null) {
+                    appendStatus("Print denied. K_doc wiped and WebSocket closed.")
+                } else {
+                    appendStatus("Print deny request failed ($denyError). K_doc wiped and WebSocket closed.")
+                }
+            }
+        }
     }
 
     private fun clearPendingPass() {
