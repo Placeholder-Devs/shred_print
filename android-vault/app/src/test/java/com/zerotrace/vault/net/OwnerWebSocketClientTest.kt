@@ -46,12 +46,10 @@ class OwnerWebSocketClientTest {
         val pubkeyRef = AtomicReference<OwnerWebSocketClient.KioskPubkeyEvent>()
         val wipeRef = AtomicReference<OwnerWebSocketClient.WipeAttestedEvent>()
         val relayPayloadRef = AtomicReference<String>()
-        val requestUrlRef = AtomicReference<okhttp3.HttpUrl>()
 
         server.enqueue(
             MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    requestUrlRef.set(response.request.url)
                     webSocket.send("""{"event":"session.paired","session_id":"sess-1","kiosk_id":"kiosk-sub-1"}""")
                     webSocket.send("""{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"Direct RAM-Only IPP","printer_name":"HP M404"}""")
                     webSocket.send("""{"event":"wipe.attested","wiped_bytes":2048,"verified_zero":true,"key_pinned":true,"buffer_pinned":false,"sha256_hex":"deadbeef"}""")
@@ -93,7 +91,9 @@ class OwnerWebSocketClientTest {
             assertTrue(pubkeyLatch.await(5, TimeUnit.SECONDS))
             assertTrue(wipeLatch.await(5, TimeUnit.SECONDS))
 
-            val url = requestUrlRef.get()
+            // The server-side listener's response.request has no query string, so read
+            // the upgrade request MockWebServer recorded (the URL the client really sent).
+            val url = server.takeRequest(5, TimeUnit.SECONDS)!!.requestUrl!!
             assertEquals("sess-1", url.queryParameter("session_id"))
             assertEquals("owner", url.queryParameter("role"))
             assertEquals("acc-tok-123", url.queryParameter("token"))
