@@ -103,6 +103,7 @@ Only routed when deployed with `-c enableCloudVault=true` (otherwise `404 cloud_
 **Owner-only presigned PUT** for the session's ciphertext at `ephemeral/<session_id>/<job_id>.zt`. The server records that key on the session (clients never choose it).
 - **Request:** `{ "session_id": "<from POST /v1/sessions>", "job_id": "job-456", "operation": "PUT", "content_type": "application/octet-stream" }`
 - **Response (`200 OK`):** `{ "url": "https://...", "key": "ephemeral/<session_id>/job-456.zt", "operation": "PUT", "expires_in": 120 }`
+- `expires_in` is at most `120` and never longer than the session's remaining TTL (`expires_at - now`), so an upload cannot land after the shredder has run.
 - **Errors:** `403 use_pickup` for `operation: "GET"` (downloads only via single-use pickup); `403` if caller is not the session owner; `404` unknown session; `410` once the session is no longer `PENDING`.
 
 #### `POST /v1/sessions`
@@ -156,6 +157,23 @@ Route selection expression: `$request.body.action`. A connection's **role and se
 
 ---
 
+### 4b. Shredder (Step Functions + `ShredderFn`)
+
+One Standard Step Functions execution per session (execution name = `session_id`), started from the table's DynamoDB Stream when the session is created (`ShredTriggerFn`). ApiFn and WsRouterFn don't call it; it reacts to their status writes.
+
+| Trigger | When the S3 copy is deleted | Final `status` | `cloud_proven.shred_reason` |
+|---|---|---|---|
+| Kiosk `wipe-attestation` | within seconds | `WIPED` | `PRINTED` |
+| Owner `POST /v1/sessions/{id}/deny` | within seconds | `DENIED` | `DENIED` |
+| Nobody prints or denies | `expires_at` + 15 s (`SHRED_GRACE_SEC`) | `EXPIRED` | `TIMEOUT` |
+
+- The shred deletes every object under `ephemeral/<session_id>/`, checks the prefix is empty, then writes `cloud_proven = { s3_deleted, cedar_revoked, deleted_at, shred_reason, objects_deleted }` on the session item. It is idempotent: a re-run keeps the first `cloud_proven` (`if_not_exists`).
+- `EXPIRED` is a new session status: a `PENDING` or `APPROVED` session that timed out. Pickup, pair, approve and presign treat it like an expired session (`410`).
+- `shred_task_token` is the Step Functions task token, stored on the session while the workflow waits and removed after the shred. It is not a secret key, but clients never need it.
+- The `vault/` lane is never touched by the shredder (its IAM is limited to `ephemeral/*`).
+
+---
+
 ### 5. DynamoDB Single-Table Schema (`ZeroTraceTable`)
 
 - **Partition Key:** `pk` (String) | **Sort Key:** `sk` (String)
@@ -164,7 +182,7 @@ Route selection expression: `$request.body.action`. A connection's **role and se
 
 | Entity | `pk` | `sk` | `GSI1PK` | `GSI1SK` | Key Attributes |
 |---|---|---|---|---|---|
-| **Session** | `SESSION#<session_id>` | `META` | `CODE#<code>` | `SESSION#<session_id>` | `session_id`, `code`, `owner_id`, `doc_key`, `ephemeral_key`, `status`, `owner_approved`, `max_prints` (`1`), `print_count` (`0\|1`), `failed_attempts`, `max_attempts`, `expires_at`, `ttl`, `paired_connection_id`, `paired_kiosk_id`, `edge_attested` |
+| **Session** | `SESSION#<session_id>` | `META` | `CODE#<code>` | `SESSION#<session_id>` | `session_id`, `code`, `owner_id`, `doc_key`, `ephemeral_key`, `status`, `owner_approved`, `max_prints` (`1`), `print_count` (`0\|1`), `failed_attempts`, `max_attempts`, `expires_at`, `ttl`, `paired_connection_id`, `paired_kiosk_id`, `edge_attested`, `cloud_proven`, `shred_task_token` |
 | **Code Lookup** | `CODE#<code>` | `SESSION` | — | — | `session_id`, `expires_at`, `ttl` |
 | **WS Connection** | `CONN#<connection_id>` | `META` | — | — | `connection_id`, `session_id`, `role`, `user_id`, `ttl` |
 | **Session↔Conn** | `SESSION#<session_id>` | `CONN#<connection_id>` | — | — | `connection_id`, `role`, `ttl` |
