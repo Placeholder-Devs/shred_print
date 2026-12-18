@@ -7,8 +7,14 @@
 //! and slower wipe-proof animation).
 
 use zerotrace_core::gui::app::ShredPrintApp;
+use zerotrace_core::gui::win32::{SingleInstanceGuard, SINGLE_INSTANCE_MUTEX_NAME};
 
 fn main() -> eframe::Result {
+    let _instance_guard = match SingleInstanceGuard::try_acquire(SINGLE_INSTANCE_MUTEX_NAME) {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let demo_flag = std::env::args().skip(1).any(|arg| arg == "--demo");
 
     let options = eframe::NativeOptions {

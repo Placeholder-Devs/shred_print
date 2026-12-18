@@ -118,6 +118,7 @@ pub enum KioskEvent {
     Downloaded {
         bytes: usize,
     },
+    PageEstimate(Option<usize>),
     Decrypted(PreWipeView),
     Printed(PrintJobResult),
     Wiped(WipeTelemetry),
@@ -514,6 +515,7 @@ where
 
     // 10. Build redacted pre-wipe RAM telemetry view (zero plaintext, zero keys).
     let document_format = detect_document_format(job.plaintext().as_slice()).to_string();
+    let page_estimate = crate::pdf_meta::estimate_pdf_pages(job.plaintext().as_slice());
     let pre_view = PreWipeView {
         session_id: paired.session_id.clone(),
         kiosk_id: kiosk_id.clone(),
@@ -527,6 +529,7 @@ where
         document_format,
     };
     let pre_wipe_panel = render_pre_wipe_panel(&pre_view, opts.use_color);
+    on_event(KioskEvent::PageEstimate(page_estimate));
     on_event(KioskEvent::Decrypted(pre_view));
 
     // 11. Stream locked buffer over IPP port 631 (hardcoded copies=1, zero spool files).
@@ -677,6 +680,7 @@ pub async fn run_kiosk_session_with_output<W: Write>(
             KioskEvent::KeyRelayed
             | KioskEvent::PickedUp
             | KioskEvent::Downloaded { .. }
+            | KioskEvent::PageEstimate(_)
             | KioskEvent::Printed(_)
             | KioskEvent::Failed { .. } => {}
         },

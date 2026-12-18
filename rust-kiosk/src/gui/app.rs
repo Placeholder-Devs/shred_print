@@ -26,13 +26,15 @@ use crate::gui::screens::code::{self, CodeEntryAction, CodeEntryState, RecentJob
 use crate::gui::screens::error::{self, ErrorScreenState};
 use crate::gui::screens::printer::{self, PrinterSetupAction, PrinterSetupState};
 use crate::gui::screens::printing::{self, PrintingState};
+use crate::gui::screens::settings::{self, SettingsAction, SettingsState};
 use crate::gui::screens::sign_in::{self, SignInAction, SignInState};
 use crate::gui::screens::waiting::{self, WaitingAction, WaitingState};
 use crate::gui::screens::wiped::{self, WipedAction, WipedState, AUTO_RETURN_SECS};
 use crate::gui::theme;
+use crate::gui::win32;
 use crate::gui::worker::{WorkerCommand, WorkerHandle, WorkerMessage};
 use crate::kiosk_flow::{KioskEvent, KioskFlowError};
-use crate::types::{KioskConfig, PrinterInfo, DEFAULT_APPROVAL_TIMEOUT_SECS};
+use crate::types::{KioskConfig, PrinterInfo, WipeTelemetry, DEFAULT_APPROVAL_TIMEOUT_SECS};
 use crate::ws_client::WsError;
 
 const STEP_LABELS: [&str; 5] = ["Code", "Paired", "Approved", "Printing", "Wiped"];
@@ -51,6 +53,7 @@ pub enum Screen {
     Printing,
     Wiped,
     Error,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,8 @@ pub struct ShredPrintApp {
     printing_state: Option<PrintingState>,
     wiped_state: Option<WipedState>,
     error_state: Option<ErrorScreenState>,
+    settings_state: SettingsState,
+    settings_return_screen: Screen,
 
     // In-memory per-session counters and recent-job history (never persisted, no secrets/codes).
     printed_count: usize,
@@ -103,10 +108,13 @@ pub struct ShredPrintApp {
     current_job_printed: bool,
     current_job_buffer_wiped: bool,
     pending_attestation: Option<bool>,
+    pending_page_estimate: Option<usize>,
+    pending_wipe_telemetry: Option<WipeTelemetry>,
 
     // Graceful window-close guard when a job is mid-flight.
     close_pending: bool,
     close_requested_at: Option<Instant>,
+    capture_exclusion_dirty: bool,
 }
 
 impl ShredPrintApp {
@@ -122,6 +130,7 @@ impl ShredPrintApp {
             config::sanitize_text_size(gui_config.text_size_pct) as f32 / 100.0
         };
         cc.egui_ctx.set_zoom_factor(zoom_factor);
+        let _ = win32::set_capture_exclusion(cc, !demo_mode);
 
         let kiosk_config = KioskConfig {
             allow_local_mock_ipp: demo_mode,
@@ -131,6 +140,7 @@ impl ShredPrintApp {
 
         let prefill_username = read_env_username();
         let initial_uri = gui_config.printer_uri.clone();
+        let settings_state = SettingsState::from_config(&gui_config, String::new());
 
         Self {
             screen: Screen::SignIn,
@@ -153,6 +163,8 @@ impl ShredPrintApp {
             printing_state: None,
             wiped_state: None,
             error_state: None,
+            settings_state,
+            settings_return_screen: Screen::CodeEntry,
 
             printed_count: 0,
             cancelled_count: 0,
@@ -165,9 +177,12 @@ impl ShredPrintApp {
             current_job_printed: false,
             current_job_buffer_wiped: false,
             pending_attestation: None,
+            pending_page_estimate: None,
+            pending_wipe_telemetry: None,
 
             close_pending: false,
             close_requested_at: None,
+            capture_exclusion_dirty: false,
         }
     }
 
@@ -318,12 +333,18 @@ impl ShredPrintApp {
                     ws.downloaded_bytes = Some(bytes);
                 }
             }
+            KioskEvent::PageEstimate(estimate) => {
+                self.pending_page_estimate = estimate;
+                if let Some(ref mut ps) = self.printing_state {
+                    ps.page_estimate = estimate;
+                }
+            }
             KioskEvent::Decrypted(view) => {
                 self.current_job_downloaded = true;
                 self.waiting_state = None;
                 self.printing_state = Some(PrintingState {
                     view,
-                    page_estimate: None,
+                    page_estimate: self.pending_page_estimate,
                     color_mode_label: None,
                     duplex_label: None,
                 });
@@ -331,34 +352,16 @@ impl ShredPrintApp {
             }
             KioskEvent::Printed(_res) => {
                 self.current_job_printed = true;
+                if let Some(telemetry) = self.pending_wipe_telemetry.take() {
+                    self.transition_to_wiped(telemetry);
+                }
             }
             KioskEvent::Wiped(telemetry) => {
                 self.current_job_buffer_wiped = true;
                 if self.current_job_printed {
-                    let anim_ms = if self.demo_mode {
-                        WIPE_ANIM_DEMO_MS
-                    } else {
-                        WIPE_ANIM_NORMAL_MS
-                    };
-                    let detail = format!("{} · 1 copy", theme::format_bytes_human(telemetry.wiped_bytes));
-                    self.printed_count += 1;
-                    self.push_recent_job(detail, "Printed", true);
-
-                    let pages_estimate = self
-                        .printing_state
-                        .as_ref()
-                        .and_then(|p| p.page_estimate);
-                    self.printing_state = None;
-                    self.waiting_state = None;
-                    self.wiped_state = Some(WipedState {
-                        telemetry,
-                        attestation_sent: self.pending_attestation,
-                        wiped_at: Instant::now(),
-                        anim_duration: Duration::from_millis(anim_ms),
-                        motion_enabled: self.gui_config.motion_enabled,
-                        pages_estimate,
-                    });
-                    self.screen = Screen::Wiped;
+                    self.transition_to_wiped(telemetry);
+                } else {
+                    self.pending_wipe_telemetry = Some(telemetry);
                 }
             }
             KioskEvent::AttestationSent(sent) => {
@@ -408,12 +411,51 @@ impl ShredPrintApp {
         }
     }
 
+    fn transition_to_wiped(&mut self, telemetry: WipeTelemetry) {
+        let anim_ms = if self.demo_mode {
+            WIPE_ANIM_DEMO_MS
+        } else {
+            WIPE_ANIM_NORMAL_MS
+        };
+        let pages_estimate = self
+            .printing_state
+            .as_ref()
+            .and_then(|p| p.page_estimate)
+            .or(self.pending_page_estimate);
+        let detail = match pages_estimate {
+            Some(pages) if pages > 0 => {
+                format!(
+                    "{} pages · {}",
+                    pages,
+                    theme::format_bytes_human(telemetry.wiped_bytes)
+                )
+            }
+            _ => format!("{} · 1 copy", theme::format_bytes_human(telemetry.wiped_bytes)),
+        };
+        self.printed_count += 1;
+        self.push_recent_job(detail, "Printed", true);
+
+        self.printing_state = None;
+        self.waiting_state = None;
+        self.wiped_state = Some(WipedState {
+            telemetry,
+            attestation_sent: self.pending_attestation,
+            wiped_at: Instant::now(),
+            anim_duration: Duration::from_millis(anim_ms),
+            motion_enabled: self.gui_config.motion_enabled,
+            pages_estimate,
+        });
+        self.screen = Screen::Wiped;
+    }
+
     fn reset_job_flags(&mut self) {
         self.current_job_key_created = false;
         self.current_job_downloaded = false;
         self.current_job_printed = false;
         self.current_job_buffer_wiped = false;
         self.pending_attestation = None;
+        self.pending_page_estimate = None;
+        self.pending_wipe_telemetry = None;
     }
 
     fn push_recent_job(&mut self, detail: String, result_label: &str, is_ok: bool) {
@@ -587,8 +629,12 @@ impl ShredPrintApp {
         let can_open_printer = self.signed_in
             && !matches!(self.screen, Screen::Waiting | Screen::Printing)
             && !self.job_active;
+        let can_open_settings = !matches!(self.screen, Screen::Waiting | Screen::Printing)
+            && !self.job_active
+            && self.screen != Screen::Settings;
 
         let mut open_printer = false;
+        let mut open_settings = false;
         let shop_name = self.gui_config.shop_name.clone();
         let (printer_dot, printer_text) = self.printer_chip_display();
         let (conn_dot, conn_text) = match self.conn_status {
@@ -642,6 +688,13 @@ impl ShredPrintApp {
                                 );
                             });
 
+                        // Settings button (small, off main path)
+                        if can_open_settings
+                            && draw_clickable_text_chip(ui, "settings_chip", "Settings")
+                        {
+                            open_settings = true;
+                        }
+
                         // Connection chip
                         theme::status_chip(ui, conn_dot, conn_text);
 
@@ -662,7 +715,24 @@ impl ShredPrintApp {
 
         if open_printer {
             self.open_printer_setup();
+        } else if open_settings {
+            self.open_settings();
         }
+    }
+
+    fn open_settings(&mut self) {
+        let printer_summary = self
+            .printer
+            .as_ref()
+            .map(|p| format!("{} · {}", p.name, p.class.as_wire_str()))
+            .unwrap_or_default();
+        self.settings_state = SettingsState::from_config(&self.gui_config, printer_summary);
+        self.settings_return_screen = if self.signed_in {
+            Screen::CodeEntry
+        } else {
+            Screen::SignIn
+        };
+        self.screen = Screen::Settings;
     }
 
     fn printer_chip_display(&self) -> (Color32, String) {
@@ -860,6 +930,7 @@ impl ShredPrintApp {
             Screen::Printing => "Printing can't be cancelled once sent",
             Screen::Wiped => "[Enter] next customer  [F11] full screen",
             Screen::Error => "[Enter] continue  [F11] full screen",
+            Screen::Settings => "[Enter] save  [Esc] back  [F11] full screen",
         }
     }
 
@@ -961,6 +1032,39 @@ impl ShredPrintApp {
                         self.handle_error_action(err_action, ctx);
                     }
                 }
+                Screen::Settings => match settings::show(ui, &mut self.settings_state) {
+                    SettingsAction::None => {}
+                    SettingsAction::Save(update) => {
+                        self.gui_config.shop_name = update.shop_name;
+                        self.gui_config.text_size_pct = update.text_size_pct;
+                        self.gui_config.motion_enabled = update.motion_enabled;
+                        self.gui_config.demo_mode = update.demo_mode;
+                        self.demo_mode = update.demo_mode;
+                        self.capture_exclusion_dirty = true;
+                        let zoom = if self.demo_mode {
+                            1.25
+                        } else {
+                            config::sanitize_text_size(self.gui_config.text_size_pct) as f32 / 100.0
+                        };
+                        ctx.set_zoom_factor(zoom);
+                        let _ = config::save_config(&self.gui_config);
+                        if self.settings_return_screen == Screen::CodeEntry {
+                            self.go_to_code_entry();
+                        } else {
+                            self.screen = self.settings_return_screen;
+                        }
+                    }
+                    SettingsAction::OpenPrinterSetup => {
+                        self.open_printer_setup();
+                    }
+                    SettingsAction::Back => {
+                        if self.settings_return_screen == Screen::CodeEntry {
+                            self.go_to_code_entry();
+                        } else {
+                            self.screen = self.settings_return_screen;
+                        }
+                    }
+                },
             });
     }
 
@@ -989,7 +1093,11 @@ impl ShredPrintApp {
 }
 
 impl eframe::App for ShredPrintApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.capture_exclusion_dirty {
+            self.capture_exclusion_dirty = false;
+            let _ = win32::set_capture_exclusion(frame, !self.demo_mode);
+        }
         let ctx = ui.ctx().clone();
         self.drain_worker(&ctx);
         self.handle_global_shortcuts(&ctx);
@@ -1016,6 +1124,36 @@ impl Drop for ShredPrintApp {
             worker.shutdown_and_join();
         }
     }
+}
+
+fn draw_clickable_text_chip(ui: &mut Ui, id_salt: &str, text: &str) -> bool {
+    let inner = Frame::new()
+        .fill(theme::CARD)
+        .stroke(Stroke::new(1.0, theme::LINE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::proportional(15.0))
+                    .color(theme::INK),
+            );
+        });
+    let resp = ui.interact(
+        inner.response.rect,
+        ui.make_persistent_id(id_salt),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_stroke(
+            inner.response.rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, theme::INK2),
+            StrokeKind::Inside,
+        );
+    }
+    resp.clicked()
 }
 
 fn draw_clickable_status_chip(
@@ -1079,7 +1217,7 @@ fn compute_step_states(
     err_wiped: bool,
 ) -> [StepVisual; 5] {
     match screen {
-        Screen::SignIn | Screen::PrinterSetup => [StepVisual::Future; 5],
+        Screen::SignIn | Screen::PrinterSetup | Screen::Settings => [StepVisual::Future; 5],
         Screen::CodeEntry => [
             StepVisual::Current,
             StepVisual::Future,

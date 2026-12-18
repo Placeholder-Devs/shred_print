@@ -5414,6 +5414,7 @@ dependencies = [
  "hex",
  "hkdf",
  "libc",
+ "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",

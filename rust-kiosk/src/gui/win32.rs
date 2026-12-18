@@ -150,6 +150,5 @@ mod tests {
     fn try_acquire_succeeds_on_host() {
         let guard = SingleInstanceGuard::try_acquire("Local\\ShredPrintKioskUnitTest");
         assert!(guard.is_some());
-        drop(guard);
     }
 }

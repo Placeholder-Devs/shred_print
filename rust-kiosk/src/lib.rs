@@ -16,6 +16,7 @@ pub mod ipp;
 pub mod kiosk_flow;
 pub mod kwrap;
 pub mod locked_mem;
+pub mod pdf_meta;
 pub mod pickup;
 pub mod printer;
 pub mod types;
