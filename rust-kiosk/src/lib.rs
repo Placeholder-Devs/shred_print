@@ -8,12 +8,20 @@
 //! - [`crypto::decrypt_envelope`]: AES-256-GCM decryption for `12B nonce || ct || 16B tag`
 //! - [`wipe::verify_wiped`]: volatile `0x00` memory wipe verification
 //! - [`printer::printer_allowlist`]: virtual/PDF/XPS/loopback printer rejection
+//! - [`types`], [`cognito`], [`ws_client`], [`pickup`], [`ipp`], [`wipe_panel`]: Day-2 kiosk E2E modules
 
+pub mod cognito;
 pub mod crypto;
+pub mod ipp;
+pub mod kiosk_flow;
 pub mod kwrap;
 pub mod locked_mem;
+pub mod pickup;
 pub mod printer;
+pub mod types;
 pub mod wipe;
+pub mod wipe_panel;
+pub mod ws_client;
 
 pub use crypto::{
     decrypt_envelope, CryptoError, AES_256_KEY_LEN, GCM_NONCE_LEN, GCM_TAG_LEN, MIN_ENVELOPE_LEN,
@@ -27,4 +35,9 @@ pub use locked_mem::{
     MemlockLimit,
 };
 pub use printer::{is_printer_allowed, printer_allowlist, validate_printer_target, PrinterError};
+pub use types::{
+    KioskConfig, PreWipeView, PrinterClass, PrinterInfo, WipeTelemetry,
+    DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_COGNITO_CLIENT_ID, DEFAULT_COGNITO_ENDPOINT,
+    DEFAULT_HTTP_BASE_URL, DEFAULT_MAX_DOCUMENT_BYTES, DEFAULT_REGION, DEFAULT_WS_URL,
+};
 pub use wipe::{verify_all_zero_volatile, verify_wiped};

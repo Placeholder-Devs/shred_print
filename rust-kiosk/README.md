@@ -23,6 +23,12 @@ This crate is **strictly decoupled from AWS SDKs** (`aws-sdk-*`, `rusoto`, etc.)
 - `src/printer.rs` (`printer_allowlist`, `validate_printer_target`, `is_printer_allowed`):
   - Case-insensitively blocks virtual/file/PDF/XPS and loopback destinations (`Print to PDF`, `Microsoft Print to PDF`, `XPS`, `Microsoft XPS Document Writer`, `cups-pdf`, `pdf`, `file://`, `localhost`, `127.0.0.1`, `::1`, `127.0.0.0/8`, `0.0.0.0`, etc.).
   - Allows physical/network printer targets such as `HP_LaserJet_M404` and `ipp://192.168.1.50/ipp/print`.
+- `src/cognito.rs`, `src/ws_client.rs`, `src/pickup.rs`, `src/ipp.rs`, `src/wipe_panel.rs`, `src/kiosk_flow.rs` (Day-2 E2E runtime):
+  - Pure-Rust (`rustls`, zero `aws-sdk-*`, zero OpenSSL) Cognito `USER_PASSWORD_AUTH` / `REFRESH_TOKEN_AUTH` sign-in (`kiosk_id = sub`).
+  - WebSocket pairing (`?role=kiosk&token=<AccessToken>`), `pair`, `kiosk-pubkey`, `key.relayed` wait loop, and `wipe-attestation`.
+  - HTTP `POST /v1/sessions/pickup` (`Authorization: Bearer <IdToken>`), in-RAM presigned S3 GET download, KWRAP-v1 unwrap, and locked RAM decryption.
+  - Pure-Rust RFC 8010/8011 IPP port 631 `Get-Printer-Attributes` probe & `Print-Job` streaming directly from `LockedBuffer` with hardcoded `copies=1` and zero spool files.
+  - Judge-safe redacted pre-wipe status card & post-wipe volatile `00 00 ...` hex-dump panel.
 
 ## Arch Linux / Linux `RLIMIT_MEMLOCK` & `CAP_IPC_LOCK` Notes
 
@@ -89,3 +95,25 @@ cargo run -- gate --input /tmp/zt_gate.zt --session-id gate-session [--expect-sh
 ```
 
 Prints `PK_KIOSK_B64=` and `KEY_PINNED=`, waits for one KWRAP-v1 `wrapped_key_b64` line on stdin, then reads the envelope, unwraps `K_doc`, decrypts, and prints `DECRYPTED_SHA256=`, `KDOC_PINNED=`, `BUFFER_PINNED=`, `WIPE_VERIFIED=0x00`. See the root README for the paired Android command.
+
+### Day-2 Live Kiosk CLI Commands (`login`, `probe-printer`, `kiosk`)
+
+Put your Cognito kiosk credentials in `.env` (gitignored, repo root or `rust-kiosk/.env`):
+```text
+KIOSK_USERNAME=<cognito-kiosk-username>
+KIOSK_PASSWORD=<cognito-kiosk-password>
+```
+
+1. **Verify Cognito login (prints `KIOSK_SUB` and expiry only; never prints tokens):**
+   ```bash
+   cargo run -- login
+   ```
+2. **Probe an IPP port 631 printer and classify its security tier:**
+   ```bash
+   cargo run -- probe-printer --printer ipp://192.168.1.50/ipp/print
+   ```
+3. **Run an end-to-end single-use print session (prompts for `--code` if omitted):**
+   ```bash
+   cargo run -- kiosk --code ZT9K2M4P --printer ipp://192.168.1.50/ipp/print
+   ```
+   Optional flags: `--credentials-file <path>`, `--timeout-secs 70`, `--allow-unknown-printer` (falls back to `Unknown` if an allowlisted printer is unreachable during probe), `--allow-local-mock-ipp` (loopback demo IPP sink only; PDF/XPS/file targets remain blocked), `--no-color`.
