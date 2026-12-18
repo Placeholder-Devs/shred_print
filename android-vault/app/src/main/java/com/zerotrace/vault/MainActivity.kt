@@ -14,6 +14,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
+import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
 import java.security.MessageDigest
 import java.util.concurrent.Executors
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     // then wiped. Never persisted.
     private var pendingPass: CryptoEnvelope.EncryptedPass? = null
     private var pendingSessionId: String? = null
+    private var ownerWsClient: OwnerWebSocketClient? = null
     private var selectedUri: Uri? = null
     private var selectedDisplayName: String = "document"
 
@@ -207,6 +209,7 @@ class MainActivity : AppCompatActivity() {
                             "Plaintext SHA-256: $plaintextSha256\n" +
                             "K_doc held in memory until you approve the print."
                     )
+                    connectOwnerWebSocket(pass.sessionId, session)
                 }
             } catch (e: Exception) {
                 CryptoEnvelope.wipe(plaintext)
@@ -219,7 +222,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun connectOwnerWebSocket(sessionId: String, session: CognitoAuthClient.AuthSession) {
+        val accessToken = session.accessToken?.takeIf { it.isNotBlank() } ?: run {
+            appendStatus("WebSocket not started: Cognito access token is required.")
+            return
+        }
+        ownerWsClient?.close()
+        val wsClient = OwnerWebSocketClient(
+            wsBaseUrl = BuildConfig.WS_URL,
+            sessionId = sessionId,
+            accessToken = accessToken,
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onConnected() {
+                    runOnUiThread {
+                        appendStatus("WebSocket connected. Waiting for kiosk to pair...")
+                    }
+                }
+
+                override fun onSessionPaired(event: OwnerWebSocketClient.SessionPairedEvent) {
+                    runOnUiThread {
+                        appendStatus("Kiosk paired (${event.kioskId}). Waiting for kiosk public key...")
+                    }
+                }
+
+                override fun onKioskPubkey(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+                    runOnUiThread {
+                        appendStatus("Kiosk public key received (${event.printerName} — ${event.printerClass}).")
+                    }
+                }
+
+                override fun onWipeAttested(event: OwnerWebSocketClient.WipeAttestedEvent) {
+                    runOnUiThread {
+                        appendStatus(
+                            "Wipe attested (verified_zero=${event.verifiedZero}, wiped_bytes=${event.wipedBytes})."
+                        )
+                    }
+                }
+
+                override fun onRejected(statusCode: Int, message: String) {
+                    runOnUiThread {
+                        appendStatus(message)
+                    }
+                }
+
+                override fun onReconnecting(attempt: Int, delayMs: Long) {
+                    runOnUiThread {
+                        appendStatus("WebSocket disconnected; reconnecting (attempt $attempt in ${delayMs}ms)...")
+                    }
+                }
+
+                override fun onError(message: String) {
+                    runOnUiThread {
+                        appendStatus("WebSocket error: $message")
+                    }
+                }
+            }
+        )
+        ownerWsClient = wsClient
+        wsClient.connect()
+    }
+
     private fun clearPendingPass() {
+        ownerWsClient?.close()
+        ownerWsClient = null
         pendingPass?.wipeAll()
         pendingPass = null
         pendingSessionId = null
@@ -231,6 +296,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun setStatus(message: String) {
         textStatus.text = message
+    }
+
+    private fun appendStatus(line: String) {
+        val current = textStatus.text?.toString().orEmpty()
+        textStatus.text = if (current.isBlank()) line else "$current\n$line"
     }
 
     private fun queryDisplayName(uri: Uri): String {

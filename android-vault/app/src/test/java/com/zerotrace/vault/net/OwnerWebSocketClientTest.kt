@@ -1,0 +1,206 @@
+package com.zerotrace.vault.net
+
+import com.google.gson.JsonParser
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+class OwnerWebSocketClientTest {
+
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun connectsWithOwnerQueryParamsParsesEventsAndSendsKeyRelay() {
+        val connectedLatch = CountDownLatch(1)
+        val pairedLatch = CountDownLatch(1)
+        val pubkeyLatch = CountDownLatch(1)
+        val wipeLatch = CountDownLatch(1)
+        val relayReceivedLatch = CountDownLatch(1)
+
+        val pairedRef = AtomicReference<OwnerWebSocketClient.SessionPairedEvent>()
+        val pubkeyRef = AtomicReference<OwnerWebSocketClient.KioskPubkeyEvent>()
+        val wipeRef = AtomicReference<OwnerWebSocketClient.WipeAttestedEvent>()
+        val relayPayloadRef = AtomicReference<String>()
+        val requestUrlRef = AtomicReference<okhttp3.HttpUrl>()
+
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    requestUrlRef.set(response.request.url)
+                    webSocket.send("""{"event":"session.paired","session_id":"sess-1","kiosk_id":"kiosk-sub-1"}""")
+                    webSocket.send("""{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"Direct RAM-Only IPP","printer_name":"HP M404"}""")
+                    webSocket.send("""{"event":"wipe.attested","wiped_bytes":2048,"verified_zero":true,"key_pinned":true,"buffer_pinned":false,"sha256_hex":"deadbeef"}""")
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    relayPayloadRef.set(text)
+                    relayReceivedLatch.countDown()
+                }
+            })
+        )
+
+        val wsUrl = server.url("/prod").toString().replaceFirst("http://", "ws://")
+        val client = OwnerWebSocketClient(
+            wsBaseUrl = wsUrl,
+            sessionId = "sess-1",
+            accessToken = "acc-tok-123",
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onConnected() = connectedLatch.countDown()
+                override fun onSessionPaired(event: OwnerWebSocketClient.SessionPairedEvent) {
+                    pairedRef.set(event)
+                    pairedLatch.countDown()
+                }
+                override fun onKioskPubkey(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+                    pubkeyRef.set(event)
+                    pubkeyLatch.countDown()
+                }
+                override fun onWipeAttested(event: OwnerWebSocketClient.WipeAttestedEvent) {
+                    wipeRef.set(event)
+                    wipeLatch.countDown()
+                }
+            }
+        )
+
+        try {
+            client.connect()
+            assertTrue(connectedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(pairedLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(pubkeyLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(wipeLatch.await(5, TimeUnit.SECONDS))
+
+            val url = requestUrlRef.get()
+            assertEquals("sess-1", url.queryParameter("session_id"))
+            assertEquals("owner", url.queryParameter("role"))
+            assertEquals("acc-tok-123", url.queryParameter("token"))
+            assertNull(url.queryParameter("user_id"))
+
+            assertEquals("sess-1", pairedRef.get().sessionId)
+            assertEquals("kiosk-sub-1", pairedRef.get().kioskId)
+
+            assertEquals("AAAA", pubkeyRef.get().pkKioskB64)
+            assertEquals("Direct RAM-Only IPP", pubkeyRef.get().printerClass)
+            assertEquals("HP M404", pubkeyRef.get().printerName)
+
+            assertEquals(2048L, wipeRef.get().wipedBytes)
+            assertTrue(wipeRef.get().verifiedZero)
+            assertTrue(wipeRef.get().keyPinned)
+            assertFalse(wipeRef.get().bufferPinned)
+
+            assertTrue(client.sendKeyRelay("dGVzdC13cmFwcGVk"))
+            assertTrue(relayReceivedLatch.await(5, TimeUnit.SECONDS))
+            val relayJson = JsonParser.parseString(relayPayloadRef.get()).asJsonObject
+            assertEquals("key-relay", relayJson.get("action").asString)
+            assertEquals("dGVzdC13cmFwcGVk", relayJson.get("wrapped_key_b64").asString)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun stopsReconnectingOn401Rejection() {
+        val rejectedLatch = CountDownLatch(1)
+        val rejectedCode = AtomicInteger(0)
+        val reconnectCount = AtomicInteger(0)
+
+        server.enqueue(MockResponse().setResponseCode(401))
+
+        val wsUrl = server.url("/prod").toString().replaceFirst("http://", "ws://")
+        val client = OwnerWebSocketClient(
+            wsBaseUrl = wsUrl,
+            sessionId = "sess-401",
+            accessToken = "expired-token",
+            initialBackoffMs = 50L,
+            maxBackoffMs = 100L,
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onRejected(statusCode: Int, message: String) {
+                    rejectedCode.set(statusCode)
+                    rejectedLatch.countDown()
+                }
+                override fun onReconnecting(attempt: Int, delayMs: Long) {
+                    reconnectCount.incrementAndGet()
+                }
+            }
+        )
+
+        try {
+            client.connect()
+            assertTrue(rejectedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(401, rejectedCode.get())
+            Thread.sleep(150)
+            assertEquals(0, reconnectCount.get())
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun reconnectsWithCappedBackoffOnUnexpectedDrop() {
+        val connectedTwiceLatch = CountDownLatch(2)
+        val reconnectingLatch = CountDownLatch(1)
+        val connectCount = AtomicInteger(0)
+
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.close(1011, "simulated_drop")
+                }
+            })
+        )
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+        )
+
+        val wsUrl = server.url("/prod").toString().replaceFirst("http://", "ws://")
+        val client = OwnerWebSocketClient(
+            wsBaseUrl = wsUrl,
+            sessionId = "sess-drop",
+            accessToken = "acc-tok",
+            client = OkHttpClient(),
+            initialBackoffMs = 50L,
+            maxBackoffMs = 100L,
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onConnected() {
+                    connectCount.incrementAndGet()
+                    connectedTwiceLatch.countDown()
+                }
+                override fun onReconnecting(attempt: Int, delayMs: Long) {
+                    reconnectingLatch.countDown()
+                }
+            }
+        )
+
+        try {
+            client.connect()
+            assertTrue(reconnectingLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(connectedTwiceLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(2, connectCount.get())
+        } finally {
+            client.close()
+        }
+    }
+}
