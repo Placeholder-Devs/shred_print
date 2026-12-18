@@ -9,8 +9,11 @@ from aws_cdk import (
     aws_apigatewayv2_integrations as apigwv2_integrations,
     aws_dynamodb as dynamodb,
     aws_lambda as _lambda,
+    aws_lambda_event_sources as lambda_event_sources,
     aws_logs as logs,
     aws_s3 as s3,
+    aws_stepfunctions as sfn,
+    aws_stepfunctions_tasks as sfn_tasks,
 )
 from constructs import Construct
 
@@ -106,6 +109,9 @@ class ZeroTraceStack(cdk.Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             time_to_live_attribute="ttl",
             removal_policy=cdk.RemovalPolicy.DESTROY,
+            # Change feed for the shredder: session created -> start the shred
+            # workflow; status DENIED/WIPED -> wake it up (ShredTriggerFn).
+            stream=dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
         )
         table.add_global_secondary_index(
             index_name="GSI1",
@@ -183,6 +189,8 @@ class ZeroTraceStack(cdk.Stack):
         table.grant_read_write_data(ws_router_fn)
         # Ready for Day-2 Cedar wiring in the pickup path.
         auth.grant_is_authorized(api_fn)
+
+        self._add_shredder(table, bucket, lambda_code)
 
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
@@ -289,3 +297,167 @@ class ZeroTraceStack(cdk.Stack):
         cdk.CfnOutput(self, "WsApiUrl", value=ws_stage.url)
         cdk.CfnOutput(self, "BucketName", value=bucket.bucket_name)
         cdk.CfnOutput(self, "TableName", value=table.table_name)
+
+    def _add_shredder(
+        self, table: dynamodb.Table, bucket: s3.Bucket, lambda_code: _lambda.Code
+    ) -> None:
+        """Step Functions shredder: delete ephemeral/<session_id>/ on print, deny or timeout.
+
+        One Standard workflow execution per session (name = session_id):
+
+            RegisterShredToken (ShredderFn, .waitForTaskToken, timeout = $.wait_seconds)
+              |- signal {"outcome": PRINTED|DENIED}  -> ReasonFromSignal -> Shred
+              |- States.Timeout                      -> ReasonTimeout    -> Shred
+              |- any other error -> WaitOutTtl (wait $.wait_seconds) -> ReasonTimeout -> Shred
+            Shred (ShredderFn, idempotent, retried) -> Shredded
+
+        ShredTriggerFn reads the table's stream: it starts the execution when a
+        session is created and sends the signal when the status becomes DENIED
+        (owner tapped Deny) or WIPED (kiosk wipe attestation). ApiFn and
+        WsRouterFn are unchanged.
+        """
+        shredder_log_group = logs.LogGroup(
+            self,
+            "ShredderFnLogGroup",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+        shredder_fn = _lambda.Function(
+            self,
+            "ShredderFn",
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="shredder_fn.handler.lambda_handler",
+            code=lambda_code,
+            memory_size=256,
+            timeout=cdk.Duration.seconds(30),
+            log_group=shredder_log_group,
+            environment={
+                "TABLE_NAME": table.table_name,
+                "BUCKET_NAME": bucket.bucket_name,
+            },
+        )
+        # Only the ephemeral/ lane: list + delete, never the optional vault/.
+        bucket.grant_read(shredder_fn, "ephemeral/*")
+        bucket.grant_delete(shredder_fn, "ephemeral/*")
+        table.grant_read_write_data(shredder_fn)
+
+        register = sfn_tasks.LambdaInvoke(
+            self,
+            "RegisterShredToken",
+            lambda_function=shredder_fn,
+            integration_pattern=sfn.IntegrationPattern.WAIT_FOR_TASK_TOKEN,
+            payload=sfn.TaskInput.from_object(
+                {
+                    "action": "register_token",
+                    "session_id": sfn.JsonPath.string_at("$.session_id"),
+                    "task_token": sfn.JsonPath.task_token,
+                }
+            ),
+            task_timeout=sfn.Timeout.at("$.wait_seconds"),
+            result_path="$.signal",
+        )
+        reason_from_signal = sfn.Pass(
+            self,
+            "ReasonFromSignal",
+            parameters={
+                "session_id.$": "$.session_id",
+                "reason.$": "$.signal.outcome",
+            },
+        )
+        reason_timeout = sfn.Pass(
+            self,
+            "ReasonTimeout",
+            parameters={"session_id.$": "$.session_id", "reason": "TIMEOUT"},
+        )
+        wait_out_ttl = sfn.Wait(
+            self,
+            "WaitOutTtl",
+            time=sfn.WaitTime.seconds_path("$.wait_seconds"),
+        )
+        shred = sfn_tasks.LambdaInvoke(
+            self,
+            "Shred",
+            lambda_function=shredder_fn,
+            payload=sfn.TaskInput.from_object(
+                {
+                    "action": "shred",
+                    "session_id": sfn.JsonPath.string_at("$.session_id"),
+                    "reason": sfn.JsonPath.string_at("$.reason"),
+                }
+            ),
+            payload_response_only=True,
+        )
+        shred.add_retry(
+            errors=["States.ALL"],
+            max_attempts=4,
+            interval=cdk.Duration.seconds(2),
+            backoff_rate=2,
+        )
+
+        register.add_catch(reason_timeout, errors=["States.Timeout"], result_path="$.error")
+        register.add_catch(wait_out_ttl, errors=["States.ALL"], result_path="$.error")
+        register.next(reason_from_signal)
+        reason_from_signal.next(shred)
+        wait_out_ttl.next(reason_timeout)
+        reason_timeout.next(shred)
+        shred.next(sfn.Succeed(self, "Shredded"))
+
+        state_machine = sfn.StateMachine(
+            self,
+            "ShredWorkflow",
+            definition_body=sfn.DefinitionBody.from_chainable(register),
+            state_machine_type=sfn.StateMachineType.STANDARD,
+            # Longest session TTL is 3600 s (+ grace); nothing should run longer.
+            timeout=cdk.Duration.hours(2),
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+
+        trigger_log_group = logs.LogGroup(
+            self,
+            "ShredTriggerFnLogGroup",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+        # Separate function from ShredderFn: the workflow invokes ShredderFn, and
+        # this one starts/signals the workflow (one function doing both would be
+        # an IAM dependency cycle).
+        trigger_fn = _lambda.Function(
+            self,
+            "ShredTriggerFn",
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="shredder_fn.trigger.lambda_handler",
+            code=lambda_code,
+            memory_size=256,
+            timeout=cdk.Duration.seconds(30),
+            log_group=trigger_log_group,
+            environment={
+                "STATE_MACHINE_ARN": state_machine.state_machine_arn,
+                "SHRED_GRACE_SEC": "15",
+            },
+        )
+        state_machine.grant_start_execution(trigger_fn)
+        state_machine.grant_task_response(trigger_fn)
+        trigger_fn.add_event_source(
+            lambda_event_sources.DynamoEventSource(
+                table,
+                starting_position=_lambda.StartingPosition.LATEST,
+                batch_size=25,
+                retry_attempts=5,
+                bisect_batch_on_error=True,
+                report_batch_item_failures=True,
+                filters=[
+                    _lambda.FilterCriteria.filter(
+                        {
+                            "dynamodb": {
+                                "Keys": {
+                                    "pk": {"S": _lambda.FilterRule.begins_with("SESSION#")},
+                                    "sk": {"S": _lambda.FilterRule.is_equal("META")},
+                                }
+                            }
+                        }
+                    )
+                ],
+            )
+        )
+
+        cdk.CfnOutput(self, "ShredWorkflowArn", value=state_machine.state_machine_arn)
