@@ -13,6 +13,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from api_fn import authz
 from api_fn.auth import extract_caller_id
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -548,6 +549,10 @@ def _handle_pickup_session(body: Mapping[str, Any], caller_id: str) -> Dict[str,
     ephemeral_key = item.get("ephemeral_key") or ""
     if not ephemeral_key.startswith("ephemeral/"):
         return _error_response(403, "missing_ephemeral_key", "Ephemeral object not ready for pickup")
+
+    # Cedar (Verified Permissions) must ALLOW before the single print is consumed; see authz.py.
+    if (denied := authz.authorize_pickup(session_id, kiosk_id, item, now)) is not None:
+        return denied
 
     # Atomic single-use consume: only ONE concurrent caller can satisfy print_count < max_prints.
     try:
