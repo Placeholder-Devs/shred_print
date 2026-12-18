@@ -118,7 +118,7 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
 
     let avail_w = ui.available_width();
     let avail_h = ui.available_height();
-    let card_w = avail_w.min(MAX_CARD_WIDTH).max(320.0);
+    let card_w = avail_w.clamp(320.0, MAX_CARD_WIDTH);
     let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
     let top_pad = ((avail_h - 460.0) * 0.35).clamp(0.0, 56.0);
 
@@ -172,7 +172,7 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
                             .hint_text("kiosk-account")
                             .desired_width(f32::INFINITY)
                             .min_size(vec2(inner_w, FIELD_HEIGHT))
-                            .vertical_align(Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .interactive(!state.busy)
                             .frame(input_frame(user_focused, state.busy)),
                     );
@@ -195,7 +195,7 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
                             .hint_text("Enter password")
                             .desired_width(f32::INFINITY)
                             .min_size(vec2(inner_w, FIELD_HEIGHT))
-                            .vertical_align(Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .interactive(!state.busy)
                             .frame(input_frame(pass_focused, state.busy)),
                     );

@@ -32,7 +32,7 @@ pub fn show(ui: &mut egui::Ui, state: &ErrorScreenState) -> Option<ErrorAction> 
     };
 
     let avail = ui.available_rect_before_wrap();
-    let card_w = avail.width().min(MAX_CARD_WIDTH).max(320.0);
+    let card_w = avail.width().clamp(320.0, MAX_CARD_WIDTH);
     let left_x = avail.min.x + ((avail.width() - card_w) * 0.5).max(0.0);
     let top_y = avail.min.y + 32.0;
     let card_bounds = Rect::from_min_size(

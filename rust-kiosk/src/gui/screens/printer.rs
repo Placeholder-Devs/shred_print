@@ -77,12 +77,15 @@ fn format_supported_formats(formats: &[String]) -> String {
     }
     formats
         .iter()
-        .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "application/pdf" => "PDF",
-            "image/pwg-raster" => "PWG raster",
-            "image/urf" => "Apple Raster",
-            "application/octet-stream" => "Raw",
-            other => other,
+        .map(|raw| {
+            let trimmed = raw.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "application/pdf" => "PDF",
+                "image/pwg-raster" => "PWG raster",
+                "image/urf" => "Apple Raster",
+                "application/octet-stream" => "Raw",
+                _ => trimmed,
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -189,7 +192,7 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                             .hint_text("ipp://192.168.1.50/ipp/print")
                             .desired_width(f32::INFINITY)
                             .min_size(vec2(inner_w, FIELD_HEIGHT))
-                            .vertical_align(Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .interactive(!state.probing)
                             .frame(input_frame(uri_focused, state.probing)),
                     );

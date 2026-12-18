@@ -982,7 +982,7 @@ mod tests {
                 minimum: 28,
             }),
             PickupError::Crypto(CryptoError::LockedMem(LockedMemError::GetRlimitFailed(
-                std::io::Error::new(std::io::ErrorKind::Other, "rlimit"),
+                std::io::Error::other("rlimit"),
             ))),
         ] {
             let view =

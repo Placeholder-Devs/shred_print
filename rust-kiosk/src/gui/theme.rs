@@ -505,7 +505,7 @@ pub fn format_bytes_commas(bytes: usize) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (idx, ch) in digits.chars().enumerate() {
         let remaining = digits.len() - idx;
-        if idx > 0 && remaining % 3 == 0 {
+        if idx > 0 && remaining.is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
