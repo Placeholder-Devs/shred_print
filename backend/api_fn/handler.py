@@ -226,7 +226,10 @@ def _handle_presign_ephemeral(body: Mapping[str, Any], caller_id: str) -> Dict[s
             return _error_response(410, "session_gone", "Session no longer accepts uploads")
         raise
 
-    expires_in = int(os.environ.get("PRESIGN_EPHEMERAL_PUT_TTL", "120"))
+    # Never let the upload URL outlive the session: the shredder deletes this prefix
+    # shortly after expires_at, and a later upload would sit in S3 with no shred.
+    max_put_ttl = int(os.environ.get("PRESIGN_EPHEMERAL_PUT_TTL", "120"))
+    expires_in = max(1, min(max_put_ttl, int(item["expires_at"]) - now))
     return _presign_object(key, "PUT", content_type, expires_in)
 
 

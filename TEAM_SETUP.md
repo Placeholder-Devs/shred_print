@@ -41,8 +41,17 @@ Verified live on 2026-12-18: full flow (create session → presign → S3 upload
 → KWRAP-v1 key relay → pickup → download → decrypt → replay blocked → wipe attestation) passed 24/24 checks with
 real Cognito accounts.
 
-**Not built yet (Day 2+):** Step Functions shredder (uploaded ciphertext is NOT auto-deleted yet), Cedar
-`IsAuthorized` in pickup, KMS receipts, Location geofence, SNS, Amplify portal.
+**Live since 2026-12-18 ~22:50 IST** (verified 27/27 live checks: print, deny, timeout, replay):
+- **Shredder (Step Functions):** the S3 copy under `ephemeral/<session_id>/` is deleted automatically: a few
+  seconds after the kiosk's `wipe-attestation` (print) or the owner's Deny, or **TTL + 15 s** after the session
+  expires unused. The session then shows status `WIPED` / `DENIED` / `EXPIRED` and gets a `cloud_proven` map
+  (`s3_deleted`, `cedar_revoked`, `deleted_at`, `shred_reason`, `objects_deleted`). A code can't be picked up after
+  it is shredded (`410`).
+- **Cedar check before pickup** (Verified Permissions). It fails closed: if AVP can't be reached, pickup returns
+  `403 policy_unavailable`; retry in a few seconds.
+
+**Not built yet (Day 3+):** KMS-signed receipts, Location geofence, SNS, CloudWatch dashboard, Amplify portal,
+kiosk GUI.
 
 ---
 
@@ -106,11 +115,11 @@ Keep passwords and tokens out of Git, chats and screenshots.
 python -m venv infra/.venv
 # Linux/macOS: source infra/.venv/bin/activate   Windows: infra\.venv\Scripts\activate
 pip install -r infra/requirements.txt moto pytest cedarpy cryptography
-pytest -q backend/api_fn/tests backend/ws_router_fn/tests infra/tests policies/tests   # expect 34 passed
+pytest -q backend/api_fn/tests backend/ws_router_fn/tests backend/shredder_fn/tests infra/tests policies/tests   # expect 81 passed
 ```
 The test dependencies are not in `infra/requirements.txt` yet; install them as above.
 
-**Rust kiosk:** `cd rust-kiosk && cargo test` (expect 16 passed).
+**Rust kiosk:** `cd rust-kiosk && cargo test` (expect 52 passed).
 - Windows: the MSVC toolchain (Visual Studio Build Tools, C++ workload) works out of the box. With the GNU
   toolchain (`stable-x86_64-pc-windows-gnu`) you also need MinGW's `dlltool` on PATH (e.g. WinLibs), or
   `windows-sys` fails with "dlltool.exe: program not found".
@@ -170,15 +179,15 @@ cdk destroy -c stage=<yourname>                                   # when done
 
 Work on a branch per task, pull/rebase `main` daily, keep PRs small.
 
-### Next steps per role (Day 2)
-- **M4 Android:** in `android-vault/app/build.gradle.kts` set `API_BASE_URL` to the HTTP URL (§2, no trailing
-  slash needed), `COGNITO_CLIENT_ID` to the App Client ID, and `USE_DEV_AUTH_HEADER` to `false`, or switch the
-  in-app toggle to Cognito and type them in. Sign in with an account from §4. Next: Approve 1 Print modal
-  (`FLAG_KEEP_SCREEN_ON`, printer-tier warning), `KeyWrap.wrapToBase64(pk_kiosk_b64, kDoc, sessionId)` → WS
-  `key-relay` (WS needs the **access** token).
-- **M3 Rust kiosk:** create a kiosk account (§4). Sign in via Cognito `InitiateAuth` (`USER_PASSWORD_AUTH`), connect
-  WS with `?role=kiosk&token=<access token>`, `pair` with the code, send `kiosk-pubkey`, wait for `key.relayed`,
-  `POST /v1/sessions/pickup` with `Authorization: Bearer <id token>`, download, unwrap/decrypt, IPP print, wipe,
-  `wipe-attestation`.
-- **M1:** Step Functions `waitForTaskToken` + idempotent `ShredderFn` (delete `ephemeral/` on print/deny/timeout).
-- **M2:** Cedar `IsAuthorized` in pickup/retry (`POLICY_STORE_ID` env + IAM grant already on `ApiFn`).
+### Next steps per role (Day 3, Sat Dec 19)
+Day 2 is done and merged: Android sign-in + Approve 1 Print + key relay (M4), Rust kiosk end-to-end (M3),
+Step Functions shredder (M1, live), Cedar check before pickup (M2, live).
+- **M4 Android:** show the destruction receipt (`cloud_proven` / `edge_attested`) once M1's receipt route lands.
+  `OwnerWebSocketClientTest` had a test bug (it read the URL from the server-side listener, which has no query
+  string); it now reads `server.takeRequest().requestUrl`. Pull and re-run `./gradlew test`.
+- **M3 Rust kiosk:** egui kiosk app (`shredprint-kiosk`, behind a `gui` feature). Spec: `SHREDPRINT_KIOSK_GUI_SPEC.md`
+  (sent separately). Must-haves by Sat 8 PM.
+- **M1:** KMS-signed split receipts + receipt route, CloudWatch dashboard/alarms, SQS DLQs, EventBridge orphan
+  sweep, X-Ray, CloudTrail S3 data events, SSE-KMS; one clean deploy.
+- **M2:** Location Service geofence, SNS receipts/alarms, Amplify portal (audit vault, browser fallback, kiosk download).
+- **Everyone, Sat ~8–9 PM:** chaos tests together (deny, timeout, replay, wrong kiosk, printer off).

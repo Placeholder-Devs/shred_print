@@ -208,7 +208,8 @@ def test_cloud_vault_is_opt_in(aws_env, monkeypatch):
 
 
 def test_presign_ephemeral_is_owner_scoped_put_only(aws_env):
-    created = _create_session()
+    # Session outlives the 120 s PUT maximum, so the full maximum is granted.
+    created = _create_session({"ttl_seconds": 300})
     sid = created["session_id"]
 
     resp = _presign_ephemeral(sid, "job-456")
@@ -236,6 +237,19 @@ def test_presign_ephemeral_is_owner_scoped_put_only(aws_env):
     # After approval the session no longer accepts uploads.
     assert _approve(sid)["statusCode"] == 200
     assert _presign_ephemeral(sid, "job-late")["statusCode"] == 410
+
+
+def test_presign_ephemeral_put_never_outlives_session(aws_env):
+    # A 30 s session must not get a 120 s upload URL: a late upload would land after
+    # the shredder has already run (TTL + grace) and stay in S3 unshredded.
+    created = _create_session({"ttl_seconds": 30})
+    resp = _presign_ephemeral(created["session_id"])
+    assert resp["statusCode"] == 200
+    body = json.loads(resp["body"])
+    remaining = created["expires_at"] - int(time.time())
+    assert 1 <= body["expires_in"] <= 30
+    assert body["expires_in"] <= remaining + 1
+    assert "X-Amz-Expires=%d" % body["expires_in"] in body["url"]
 
 
 def test_session_ephemeral_key_cannot_be_client_chosen(aws_env):
