@@ -108,3 +108,59 @@ def test_auth_avp_logical_ids_unchanged() -> None:
     ids = template["Resources"].keys()
     assert any(i.startswith("AuthAvpUserPool") for i in ids)
     assert any(i.startswith("AuthAvpPolicyStore") for i in ids)
+
+
+def _state_machine_definition(template: dict) -> dict:
+    sm = _of_type(template, "AWS::StepFunctions::StateMachine")
+    assert len(sm) == 1
+    parts = sm[0]["Properties"]["DefinitionString"]["Fn::Join"][1]
+    # CDK splices resource ARNs into JSON strings; stand in plain text for them.
+    return json.loads("".join(p if isinstance(p, str) else "REF" for p in parts))
+
+
+def test_shredder_workflow_wiring() -> None:
+    template = _synth()
+    sm = _of_type(template, "AWS::StepFunctions::StateMachine")[0]["Properties"]
+    assert sm["StateMachineType"] == "STANDARD"
+
+    states = _state_machine_definition(template)["States"]
+    register = states["RegisterShredToken"]
+    assert register["Resource"].endswith(":states:::lambda:invoke.waitForTaskToken")
+    assert register["TimeoutSecondsPath"] == "$.wait_seconds"
+    catches = {tuple(c["ErrorEquals"]): c["Next"] for c in register["Catch"]}
+    assert catches[("States.Timeout",)] == "ReasonTimeout"
+    assert catches[("States.ALL",)] == "WaitOutTtl"
+    # Every path ends in the shred.
+    assert states["ReasonFromSignal"]["Next"] == "Shred"
+    assert states["ReasonTimeout"]["Next"] == "Shred"
+    assert states["WaitOutTtl"]["Next"] == "ReasonTimeout"
+    assert states["Shred"]["Next"] == "Shredded"
+    assert any(r["ErrorEquals"] == ["States.ALL"] for r in states["Shred"]["Retry"])
+
+
+def test_shredder_functions_and_stream_trigger() -> None:
+    template = _synth()
+    fns = {
+        f["Properties"]["Handler"]: f["Properties"]
+        for f in _of_type(template, "AWS::Lambda::Function")
+        if "Handler" in f["Properties"]
+    }
+    for handler in ("shredder_fn.handler.lambda_handler", "shredder_fn.trigger.lambda_handler"):
+        assert fns[handler]["Runtime"] == "python3.12"
+        assert "ReservedConcurrentExecutions" not in fns[handler]
+    assert "STATE_MACHINE_ARN" in fns["shredder_fn.trigger.lambda_handler"]["Environment"]["Variables"]
+
+    table = _of_type(template, "AWS::DynamoDB::Table")[0]["Properties"]
+    assert table["StreamSpecification"] == {"StreamViewType": "NEW_AND_OLD_IMAGES"}
+
+    esm = _of_type(template, "AWS::Lambda::EventSourceMapping")
+    assert len(esm) == 1
+    props = esm[0]["Properties"]
+    assert props["FunctionResponseTypes"] == ["ReportBatchItemFailures"]
+    pattern = json.loads(props["FilterCriteria"]["Filters"][0]["Pattern"])
+    assert pattern == {"dynamodb": {"Keys": {"pk": {"S": [{"prefix": "SESSION#"}]}, "sk": {"S": ["META"]}}}}
+
+    # The shredder may only delete under ephemeral/, never vault/.
+    policies = json.dumps(_of_type(template, "AWS::IAM::Policy"))
+    assert "vault/" not in policies
+    assert "ephemeral/*" in policies
