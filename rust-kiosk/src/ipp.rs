@@ -130,6 +130,39 @@ pub struct IppResponse {
     pub attributes: BTreeMap<String, Vec<IppValue>>,
 }
 
+/// Optional print capabilities advertised by an IPP printer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrinterCapabilities {
+    pub color_modes: Vec<String>,
+    pub sides: Vec<String>,
+}
+
+impl PrinterCapabilities {
+    /// Returns true if the printer advertises `"monochrome"` or `"auto-monochrome"`
+    /// (case-insensitive).
+    pub fn supports_monochrome(&self) -> bool {
+        self.color_modes.iter().any(|mode| {
+            mode.eq_ignore_ascii_case("monochrome") || mode.eq_ignore_ascii_case("auto-monochrome")
+        })
+    }
+
+    /// Returns true if the printer advertises `"two-sided-long-edge"` or
+    /// `"two-sided-short-edge"` (case-insensitive).
+    pub fn supports_two_sided(&self) -> bool {
+        self.sides.iter().any(|side| {
+            side.eq_ignore_ascii_case("two-sided-long-edge")
+                || side.eq_ignore_ascii_case("two-sided-short-edge")
+        })
+    }
+}
+
+/// Optional operator-selected IPP job attributes. Copies always remains `HARDCODED_COPIES` (1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintOptions {
+    pub monochrome: bool,
+    pub two_sided: bool,
+}
+
 /// Result of streaming a locked plaintext buffer via IPP `Print-Job`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrintJobResult {
@@ -358,6 +391,8 @@ pub fn encode_get_printer_attributes(ipp_uri: &str, request_id: i32) -> Vec<u8> 
         "document-format-supported",
         "printer-state",
         "copies-supported",
+        "print-color-mode-supported",
+        "sides-supported",
     ];
     for (idx, attr) in requested.iter().enumerate() {
         let name = if idx == 0 { "requested-attributes" } else { "" };
@@ -368,9 +403,15 @@ pub fn encode_get_printer_attributes(ipp_uri: &str, request_id: i32) -> Vec<u8> 
     buf
 }
 
-/// Encodes an RFC 8010/8011 `Print-Job` (0x0002) header in IPP 2.0 wire format with `copies=1`.
-pub fn encode_print_job_header(ipp_uri: &str, request_id: i32, document_format: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(192);
+/// Encodes an RFC 8010/8011 `Print-Job` (0x0002) header in IPP 2.0 wire format with `copies=1`
+/// and optional `print-color-mode` / `sides` job attributes.
+pub fn encode_print_job_header_with_options(
+    ipp_uri: &str,
+    request_id: i32,
+    document_format: &str,
+    options: PrintOptions,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
     buf.push(IPP_VERSION_MAJOR);
     buf.push(IPP_VERSION_MINOR);
     buf.extend_from_slice(&OP_PRINT_JOB.to_be_bytes());
@@ -399,9 +440,25 @@ pub fn encode_print_job_header(ipp_uri: &str, request_id: i32, document_format: 
         "copies",
         &HARDCODED_COPIES.to_be_bytes(),
     );
+    if options.monochrome {
+        push_ipp_attr_str(&mut buf, VAL_TAG_KEYWORD, "print-color-mode", "monochrome");
+    }
+    if options.two_sided {
+        push_ipp_attr_str(&mut buf, VAL_TAG_KEYWORD, "sides", "two-sided-long-edge");
+    }
 
     buf.push(TAG_END_OF_ATTRIBUTES);
     buf
+}
+
+/// Encodes an RFC 8010/8011 `Print-Job` (0x0002) header in IPP 2.0 wire format with `copies=1`.
+pub fn encode_print_job_header(ipp_uri: &str, request_id: i32, document_format: &str) -> Vec<u8> {
+    encode_print_job_header_with_options(
+        ipp_uri,
+        request_id,
+        document_format,
+        PrintOptions::default(),
+    )
 }
 
 fn read_u16_be(bytes: &[u8], pos: &mut usize, ctx: &str) -> Result<u16, IppError> {
@@ -617,17 +674,37 @@ fn first_string_attr(resp: &IppResponse, name: &str) -> Option<String> {
         .find_map(|v| v.as_str().map(str::to_string))
 }
 
+fn string_list_attr(resp: &IppResponse, name: &str) -> Vec<String> {
+    resp.attributes
+        .get(name)
+        .map(|vals| {
+            vals.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Extracts optional color-mode and duplex capabilities from a `Get-Printer-Attributes` response.
+pub fn extract_capabilities(resp: &IppResponse) -> PrinterCapabilities {
+    PrinterCapabilities {
+        color_modes: string_list_attr(resp, "print-color-mode-supported"),
+        sides: string_list_attr(resp, "sides-supported"),
+    }
+}
+
 fn extract_status_message(resp: &IppResponse) -> Option<String> {
     first_string_attr(resp, "status-message")
 }
 
-/// Probes an IPP port 631 printer via `Get-Printer-Attributes` (5-second timeout).
-pub async fn probe_printer(
+/// Probes an IPP port 631 printer via `Get-Printer-Attributes` (5-second timeout) and returns
+/// both printer classification info and optional print capabilities.
+pub async fn probe_printer_capabilities(
     http: &reqwest::Client,
     printer_uri: &str,
-    allow_local_mock: bool,
-) -> Result<PrinterInfo, IppError> {
-    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock)?;
+    allow_local_mock_ipp: bool,
+) -> Result<(PrinterInfo, PrinterCapabilities), IppError> {
+    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
     let request_body = encode_get_printer_attributes(&canonical_ipp_uri, 1);
 
     let resp = http
@@ -660,45 +737,52 @@ pub async fn probe_printer(
         .or_else(|| make_and_model.clone())
         .unwrap_or_else(|| canonical_ipp_uri.clone());
 
-    let supported_formats = ipp_resp
-        .attributes
-        .get("document-format-supported")
-        .map(|vals| {
-            vals.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let supported_formats = string_list_attr(&ipp_resp, "document-format-supported");
     let class = classify_printer(&ipp_resp);
+    let capabilities = extract_capabilities(&ipp_resp);
 
-    Ok(PrinterInfo {
+    let info = PrinterInfo {
         name,
         class,
         uri: canonical_ipp_uri,
         make_and_model,
         supported_formats,
-    })
+    };
+
+    Ok((info, capabilities))
 }
 
-/// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`.
+/// Probes an IPP port 631 printer via `Get-Printer-Attributes` (5-second timeout).
+pub async fn probe_printer(
+    http: &reqwest::Client,
+    printer_uri: &str,
+    allow_local_mock: bool,
+) -> Result<PrinterInfo, IppError> {
+    probe_printer_capabilities(http, printer_uri, allow_local_mock)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`
+/// and optional `print-color-mode` / `sides` attributes.
 ///
 /// Builds the IPP header + document bytes inside `Zeroizing<Vec<u8>>` in RAM (never writing
 /// spool/temp files to disk) and immediately zeroizes the request buffer after `.send().await`
 /// on both success and error paths.
-pub async fn print_locked_buffer(
+pub async fn print_locked_buffer_with_options(
     http: &reqwest::Client,
     printer_uri: &str,
-    plaintext: &LockedBuffer,
-    allow_local_mock: bool,
+    buf: &LockedBuffer,
+    allow_local_mock_ipp: bool,
+    options: PrintOptions,
 ) -> Result<PrintJobResult, IppError> {
-    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock)?;
-    let document_format = detect_document_format(plaintext.as_slice());
-    let header = encode_print_job_header(&canonical_ipp_uri, 2, document_format);
+    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
+    let document_format = detect_document_format(buf.as_slice());
+    let header = encode_print_job_header_with_options(&canonical_ipp_uri, 2, document_format, options);
 
-    let mut payload = Zeroizing::new(Vec::with_capacity(header.len() + plaintext.len()));
+    let mut payload = Zeroizing::new(Vec::with_capacity(header.len() + buf.len()));
     payload.extend_from_slice(&header);
-    payload.extend_from_slice(plaintext.as_slice());
+    payload.extend_from_slice(buf.as_slice());
     let bytes_sent = payload.len();
 
     let send_result = http
@@ -744,4 +828,209 @@ pub async fn print_locked_buffer(
         copies: HARDCODED_COPIES,
         bytes_sent,
     })
+}
+
+/// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`.
+///
+/// Builds the IPP header + document bytes inside `Zeroizing<Vec<u8>>` in RAM (never writing
+/// spool/temp files to disk) and immediately zeroizes the request buffer after `.send().await`
+/// on both success and error paths.
+pub async fn print_locked_buffer(
+    http: &reqwest::Client,
+    printer_uri: &str,
+    plaintext: &LockedBuffer,
+    allow_local_mock: bool,
+) -> Result<PrintJobResult, IppError> {
+    print_locked_buffer_with_options(
+        http,
+        printer_uri,
+        plaintext,
+        allow_local_mock,
+        PrintOptions::default(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains_attr(packet: &[u8], tag: u8, name: &str, value: &[u8]) -> bool {
+        let mut expected = Vec::new();
+        push_ipp_attr_bytes(&mut expected, tag, name, value);
+        packet.windows(expected.len()).any(|w| w == expected.as_slice())
+    }
+
+    fn make_response(attrs: BTreeMap<String, Vec<IppValue>>) -> IppResponse {
+        IppResponse {
+            version_major: 2,
+            version_minor: 0,
+            status_code: 0,
+            request_id: 1,
+            attributes: attrs,
+        }
+    }
+
+    #[test]
+    fn get_printer_attributes_requests_color_mode_and_sides() {
+        let req = encode_get_printer_attributes("ipp://192.168.1.50:631/ipp/print", 7);
+        assert!(req
+            .windows(b"print-color-mode-supported".len())
+            .any(|w| w == b"print-color-mode-supported"));
+        assert!(req
+            .windows(b"sides-supported".len())
+            .any(|w| w == b"sides-supported"));
+        assert_eq!(req.last(), Some(&TAG_END_OF_ATTRIBUTES));
+    }
+
+    #[test]
+    fn extract_capabilities_reads_color_modes_and_sides() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "print-color-mode-supported".to_string(),
+            vec![
+                IppValue::Keyword("color".to_string()),
+                IppValue::Keyword("monochrome".to_string()),
+                IppValue::Integer(42),
+            ],
+        );
+        attrs.insert(
+            "sides-supported".to_string(),
+            vec![
+                IppValue::Keyword("one-sided".to_string()),
+                IppValue::Keyword("two-sided-long-edge".to_string()),
+            ],
+        );
+
+        let caps = extract_capabilities(&make_response(attrs));
+        assert_eq!(caps.color_modes, vec!["color", "monochrome"]);
+        assert_eq!(caps.sides, vec!["one-sided", "two-sided-long-edge"]);
+        assert!(caps.supports_monochrome());
+        assert!(caps.supports_two_sided());
+    }
+
+    #[test]
+    fn extract_capabilities_defaults_to_empty_when_missing() {
+        let caps = extract_capabilities(&make_response(BTreeMap::new()));
+        assert!(caps.color_modes.is_empty());
+        assert!(caps.sides.is_empty());
+        assert!(!caps.supports_monochrome());
+        assert!(!caps.supports_two_sided());
+    }
+
+    #[test]
+    fn supports_monochrome_and_two_sided_are_case_insensitive() {
+        let caps_auto_short = PrinterCapabilities {
+            color_modes: vec!["Auto-Monochrome".to_string()],
+            sides: vec!["TWO-SIDED-SHORT-EDGE".to_string()],
+        };
+        assert!(caps_auto_short.supports_monochrome());
+        assert!(caps_auto_short.supports_two_sided());
+
+        let caps_color_only = PrinterCapabilities {
+            color_modes: vec!["color".to_string(), "auto".to_string()],
+            sides: vec!["one-sided".to_string()],
+        };
+        assert!(!caps_color_only.supports_monochrome());
+        assert!(!caps_color_only.supports_two_sided());
+    }
+
+    #[test]
+    fn encode_print_job_header_includes_copies_1_and_optional_attributes() {
+        let default_hdr =
+            encode_print_job_header_with_options("ipp://192.168.1.50:631/ipp/print", 1, "application/pdf", PrintOptions::default());
+        assert!(contains_attr(
+            &default_hdr,
+            VAL_TAG_INTEGER,
+            "copies",
+            &1i32.to_be_bytes()
+        ));
+        assert!(!default_hdr
+            .windows(b"print-color-mode".len())
+            .any(|w| w == b"print-color-mode"));
+        assert!(!default_hdr
+            .windows(b"sides".len())
+            .any(|w| w == b"sides"));
+
+        let mono_hdr = encode_print_job_header_with_options(
+            "ipp://192.168.1.50:631/ipp/print",
+            2,
+            "application/pdf",
+            PrintOptions {
+                monochrome: true,
+                two_sided: false,
+            },
+        );
+        assert!(contains_attr(
+            &mono_hdr,
+            VAL_TAG_INTEGER,
+            "copies",
+            &1i32.to_be_bytes()
+        ));
+        assert!(contains_attr(
+            &mono_hdr,
+            VAL_TAG_KEYWORD,
+            "print-color-mode",
+            b"monochrome"
+        ));
+        assert!(!mono_hdr.windows(b"sides".len()).any(|w| w == b"sides"));
+
+        let duplex_mono_hdr = encode_print_job_header_with_options(
+            "ipp://192.168.1.50:631/ipp/print",
+            3,
+            "application/pdf",
+            PrintOptions {
+                monochrome: true,
+                two_sided: true,
+            },
+        );
+        assert!(contains_attr(
+            &duplex_mono_hdr,
+            VAL_TAG_INTEGER,
+            "copies",
+            &1i32.to_be_bytes()
+        ));
+        assert!(contains_attr(
+            &duplex_mono_hdr,
+            VAL_TAG_KEYWORD,
+            "print-color-mode",
+            b"monochrome"
+        ));
+        assert!(contains_attr(
+            &duplex_mono_hdr,
+            VAL_TAG_KEYWORD,
+            "sides",
+            b"two-sided-long-edge"
+        ));
+
+        // Verify optional job attributes appear inside the job-attributes group before end tag.
+        let job_tag_pos = duplex_mono_hdr
+            .iter()
+            .position(|&b| b == TAG_JOB_ATTRIBUTES)
+            .expect("job-attributes tag present");
+        let end_tag_pos = duplex_mono_hdr
+            .iter()
+            .rposition(|&b| b == TAG_END_OF_ATTRIBUTES)
+            .expect("end-of-attributes tag present");
+        assert!(job_tag_pos < end_tag_pos);
+        let job_group = &duplex_mono_hdr[job_tag_pos..end_tag_pos];
+        assert!(contains_attr(
+            job_group,
+            VAL_TAG_INTEGER,
+            "copies",
+            &1i32.to_be_bytes()
+        ));
+        assert!(contains_attr(
+            job_group,
+            VAL_TAG_KEYWORD,
+            "print-color-mode",
+            b"monochrome"
+        ));
+        assert!(contains_attr(
+            job_group,
+            VAL_TAG_KEYWORD,
+            "sides",
+            b"two-sided-long-edge"
+        ));
+    }
 }
