@@ -259,9 +259,10 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onWipeAttested(event: OwnerWebSocketClient.WipeAttestedEvent) {
                     runOnUiThread {
-                        appendStatus(
-                            "Wipe attested (verified_zero=${event.verifiedZero}, wiped_bytes=${event.wipedBytes})."
-                        )
+                        appendStatus(event.toStatusText())
+                        ownerWsClient?.close()
+                        ownerWsClient = null
+                        pendingSessionId = null
                     }
                 }
 

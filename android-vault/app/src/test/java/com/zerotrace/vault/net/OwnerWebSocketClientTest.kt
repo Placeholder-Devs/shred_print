@@ -110,6 +110,10 @@ class OwnerWebSocketClientTest {
             assertTrue(wipeRef.get().verifiedZero)
             assertTrue(wipeRef.get().keyPinned)
             assertFalse(wipeRef.get().bufferPinned)
+            val wipeStatus = wipeRef.get().toStatusText()
+            assertTrue(wipeStatus.contains("verified_zero=true"))
+            assertTrue(wipeStatus.contains("wiped_bytes=2048"))
+            assertFalse(wipeStatus.contains("deadbeef"))
 
             assertTrue(client.sendKeyRelay("dGVzdC13cmFwcGVk"))
             assertTrue(relayReceivedLatch.await(5, TimeUnit.SECONDS))

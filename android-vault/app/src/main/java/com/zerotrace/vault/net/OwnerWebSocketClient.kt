@@ -49,7 +49,12 @@ class OwnerWebSocketClient(
         val verifiedZero: Boolean,
         val keyPinned: Boolean,
         val bufferPinned: Boolean
-    )
+    ) {
+        fun toStatusText(): String {
+            return "Kiosk wipe attested: verified_zero=$verifiedZero, wiped_bytes=$wipedBytes " +
+                "(key_pinned=$keyPinned, buffer_pinned=$bufferPinned)."
+        }
+    }
 
     interface Listener {
         fun onConnected() {}
