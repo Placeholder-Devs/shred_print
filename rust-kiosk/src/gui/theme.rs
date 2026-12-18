@@ -8,7 +8,7 @@
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Layout, Margin, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind,
-    TextStyle, Theme, Ui, Visuals, WidgetInfo, WidgetType,
+    TextStyle, Theme, Ui, Visuals, WidgetInfo, Role,
 };
 
 pub const PAPER: Color32 = Color32::from_rgb(0xF5, 0xF4, 0xF0);
@@ -232,7 +232,7 @@ fn action_button(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(desired, sense);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
 
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

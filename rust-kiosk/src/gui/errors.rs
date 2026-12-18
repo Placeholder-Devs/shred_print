@@ -360,7 +360,7 @@ fn map_pickup_error(stage: KioskStage, error: &PickupError, print_used_up: bool)
             format!("unknown_code (404) · {}", stage.as_str()),
             "Try again",
             ErrorAction::RetryCode,
-            false,
+            print_used_up,
             false,
         ),
         PickupError::SessionGone {
