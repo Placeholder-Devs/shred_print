@@ -5,6 +5,7 @@ from pathlib import Path
 import aws_cdk as cdk
 from aws_cdk import (
     aws_apigatewayv2 as apigwv2,
+    aws_apigatewayv2_authorizers as apigwv2_authorizers,
     aws_apigatewayv2_integrations as apigwv2_integrations,
     aws_dynamodb as dynamodb,
     aws_lambda as _lambda,
@@ -13,15 +14,44 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from infra.constructs.auth_avp import AuthAvpConstruct
+
+# Files under backend/ that must never ship inside the Lambda zip.
+_LAMBDA_ASSET_EXCLUDES = [
+    "**/tests",
+    "**/__pycache__",
+    "**/*.pyc",
+    ".pytest_cache",
+]
+
 
 class ZeroTraceStack(cdk.Stack):
-    """Core ZeroTrace serverless stack: S3, DynamoDB, Docker Lambdas, HTTP + WS APIs."""
+    """Core ZeroTrace serverless stack: S3, DynamoDB, zipped Python Lambdas, HTTP + WS APIs.
+
+    CDK context flags (``-c key=value``):
+      - ``allow_dev_auth`` (default ``true``): accept ``X-ZeroTrace-Dev-Auth``. When
+        ``false``, every HTTP route except ``/health`` requires a Cognito JWT.
+      - ``printTtlSec`` (default ``60``): default print-session TTL in seconds.
+      - ``enableCloudVault`` (default ``false``): [OPTIONAL] encrypted S3 ``vault/``
+        backup. Off by default (Phone-Only Vault).
+
+    No reserved or provisioned concurrency is set anywhere: fresh AWS accounts cap
+    regional Lambda concurrency at 10 and such settings fail the deploy.
+    """
 
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        allow_dev_auth = str(self.node.try_get_context("allow_dev_auth") or "true")
+        allow_dev_auth = str(self.node.try_get_context("allow_dev_auth") or "true").lower()
+        print_ttl_sec = str(int(self.node.try_get_context("printTtlSec") or 60))
+        enable_cloud_vault = str(
+            self.node.try_get_context("enableCloudVault") or "false"
+        ).lower()
         backend_dir = str((Path(__file__).resolve().parent.parent / "backend").resolve())
+
+        # Cognito User Pool + Verified Permissions (Cedar). Construct ID unchanged
+        # ("AuthAvp") so logical IDs match the Day-1 stack.
+        auth = AuthAvpConstruct(self, "AuthAvp")
 
         # S3 bucket for encrypted vault/ and single-use ephemeral/ envelopes.
         # Zero hardcoded physical names; RemovalPolicy.DESTROY for clean teardown.
@@ -102,14 +132,17 @@ class ZeroTraceStack(cdk.Stack):
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
 
-        # ECR container-image Lambdas built from backend/Dockerfile.
-        api_fn = _lambda.DockerImageFunction(
+        # Zipped Python Lambdas (no ECR): boto3 ships with the python3.12 runtime, so
+        # backend/ is zipped as-is and `cdk deploy --hotswap-fallback` updates code
+        # in seconds.
+        lambda_code = _lambda.Code.from_asset(backend_dir, exclude=_LAMBDA_ASSET_EXCLUDES)
+
+        api_fn = _lambda.Function(
             self,
             "ApiFn",
-            code=_lambda.DockerImageCode.from_image_asset(
-                directory=backend_dir,
-                cmd=["api_fn.handler.lambda_handler"],
-            ),
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="api_fn.handler.lambda_handler",
+            code=lambda_code,
             memory_size=512,
             timeout=cdk.Duration.seconds(15),
             log_group=api_log_group,
@@ -120,16 +153,18 @@ class ZeroTraceStack(cdk.Stack):
                 "PRESIGN_VAULT_TTL": "300",
                 "PRESIGN_EPHEMERAL_PUT_TTL": "120",
                 "PRESIGN_EPHEMERAL_GET_TTL": "60",
+                "DEFAULT_PRINT_TTL_SEC": print_ttl_sec,
+                "ENABLE_CLOUD_VAULT": enable_cloud_vault,
+                "POLICY_STORE_ID": auth.policy_store_id,
             },
         )
 
-        ws_router_fn = _lambda.DockerImageFunction(
+        ws_router_fn = _lambda.Function(
             self,
             "WsRouterFn",
-            code=_lambda.DockerImageCode.from_image_asset(
-                directory=backend_dir,
-                cmd=["ws_router_fn.handler.lambda_handler"],
-            ),
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="ws_router_fn.handler.lambda_handler",
+            code=lambda_code,
             memory_size=512,
             timeout=cdk.Duration.seconds(15),
             log_group=ws_log_group,
@@ -143,6 +178,8 @@ class ZeroTraceStack(cdk.Stack):
         bucket.grant_read_write(api_fn)
         table.grant_read_write_data(api_fn)
         table.grant_read_write_data(ws_router_fn)
+        # Ready for Day-2 Cedar wiring in the pickup path.
+        auth.grant_is_authorized(api_fn)
 
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
@@ -166,6 +203,16 @@ class ZeroTraceStack(cdk.Stack):
             "ApiLambdaIntegration", api_fn
         )
 
+        # With dev auth off, API Gateway validates the Cognito JWT and passes its
+        # claims to ApiFn (requestContext.authorizer.jwt.claims).
+        jwt_authorizer = None
+        if allow_dev_auth != "true":
+            jwt_authorizer = apigwv2_authorizers.HttpUserPoolAuthorizer(
+                "CognitoJwtAuthorizer",
+                auth.user_pool,
+                user_pool_clients=[auth.user_pool_client],
+            )
+
         http_routes = [
             (apigwv2.HttpMethod.GET, "/health"),
             (apigwv2.HttpMethod.POST, "/v1/presign/vault"),
@@ -175,11 +222,14 @@ class ZeroTraceStack(cdk.Stack):
             (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/deny"),
             (apigwv2.HttpMethod.POST, "/v1/sessions/pickup"),
         ]
+        if enable_cloud_vault != "true":
+            http_routes.remove((apigwv2.HttpMethod.POST, "/v1/presign/vault"))
         for method, path in http_routes:
             http_api.add_routes(
                 path=path,
                 methods=[method],
                 integration=api_integration,
+                authorizer=None if path == "/health" else jwt_authorizer,
             )
 
         # WebSocket API Gateway v2 with stage throttling (rate=20, burst=40).
@@ -203,7 +253,13 @@ class ZeroTraceStack(cdk.Stack):
                 )
             ),
         )
-        for action_route in ("pair", "approve", "key-relay", "wipe-attestation"):
+        for action_route in (
+            "pair",
+            "kiosk-pubkey",
+            "approve",
+            "key-relay",
+            "wipe-attestation",
+        ):
             ws_api.add_route(
                 action_route,
                 integration=apigwv2_integrations.WebSocketLambdaIntegration(

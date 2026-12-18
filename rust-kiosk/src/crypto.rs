@@ -36,9 +36,11 @@ pub enum CryptoError {
 /// Decrypts a ZeroTrace `.zt` envelope (`12B nonce || ct || 16B tag`, empty AAD)
 /// directly into an `mlock`'d [`LockedBuffer`].
 ///
-/// Ciphertext is copied into the pre-locked buffer and decrypted in place so
-/// plaintext never resides in unlocked heap memory. If authentication fails, the
-/// locked buffer is zeroized and unlocked on drop before returning an error.
+/// Ciphertext is copied into a page-aligned buffer that the kiosk *tries* to lock
+/// before decrypting in place. Whole documents can exceed OS lock quotas (the
+/// delta spec pins keys and small strip buffers, not full documents), so the
+/// returned buffer's [`LockedBuffer::has_os_mlock`] must be reported honestly as
+/// `buffer_pinned`. If authentication fails, the buffer is zeroized on drop.
 pub fn decrypt_envelope(key: &[u8; AES_256_KEY_LEN], envelope: &[u8]) -> Result<LockedBuffer, CryptoError> {
     if envelope.len() < MIN_ENVELOPE_LEN {
         return Err(CryptoError::EnvelopeTooShort {
@@ -51,8 +53,8 @@ pub fn decrypt_envelope(key: &[u8; AES_256_KEY_LEN], envelope: &[u8]) -> Result<
     let ct_len = ct_and_tag.len() - GCM_TAG_LEN;
     let (ct_bytes, tag_bytes) = ct_and_tag.split_at(ct_len);
 
-    // Lock destination pages BEFORE writing or decrypting plaintext.
-    let mut output = LockedBuffer::new_zeroed(ct_len)?;
+    // Try to lock destination pages BEFORE writing or decrypting plaintext.
+    let mut output = LockedBuffer::new_zeroed_best_effort(ct_len);
     output.as_mut_slice().copy_from_slice(ct_bytes);
 
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));

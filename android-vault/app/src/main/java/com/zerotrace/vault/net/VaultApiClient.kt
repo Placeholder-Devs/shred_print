@@ -49,12 +49,33 @@ class VaultApiClient(
         val expires_in: Int
     )
 
+    /**
+     * The ephemeral object key is assigned by the server in [requestEphemeralPresign];
+     * omit [ttl_seconds] to use the stack default (CDK context `printTtlSec`).
+     * Gson skips null fields.
+     */
     data class CreateSessionRequest(
         val owner_id: String,
-        val doc_key: String,
-        val ephemeral_key: String,
-        val ttl_seconds: Int = 300,
+        val doc_key: String? = null,
+        val ttl_seconds: Int? = null,
         val max_attempts: Int = 5
+    )
+
+    data class PresignEphemeralRequest(
+        val session_id: String,
+        val job_id: String,
+        val operation: String = "PUT",
+        val content_type: String = "application/octet-stream"
+    )
+
+    /** Result of [createPrintPass]: show [code] to the user; ciphertext is in S3 ephemeral/. */
+    data class PrintPassResult(
+        val sessionId: String,
+        val code: String,
+        val expiresAt: Long,
+        val ephemeralKey: String,
+        val putStatusCode: Int,
+        val uploadedBytes: Int
     )
 
     data class CreateSessionResponse(
@@ -68,7 +89,7 @@ class VaultApiClient(
 
     data class ApproveSessionRequest(
         val owner_id: String,
-        val ephemeral_key: String
+        val ephemeral_key: String? = null
     )
 
     data class ApproveSessionResponse(
@@ -171,6 +192,46 @@ class VaultApiClient(
         return VaultUploadResult(
             key = presign.key,
             presignedUrl = presign.url,
+            putStatusCode = status,
+            uploadedBytes = ciphertextEnvelope.size
+        )
+    }
+
+    /** Owner-only presigned PUT for the session's ephemeral ciphertext (key recorded server-side). */
+    fun requestEphemeralPresign(
+        sessionId: String,
+        jobId: String,
+        auth: AuthConfig,
+        contentType: String = "application/octet-stream"
+    ): PresignVaultResponse {
+        return postJson(
+            path = "/v1/presign/ephemeral",
+            body = PresignEphemeralRequest(session_id = sessionId, job_id = jobId, content_type = contentType),
+            auth = auth,
+            responseClass = PresignVaultResponse::class.java
+        )
+    }
+
+    /**
+     * Phone-Only Vault print flow: create a single-use session, get an owner-scoped
+     * presigned PUT under `ephemeral/<session_id>/`, and upload the ciphertext.
+     * The plaintext document never leaves the phone and nothing is written to `vault/`.
+     */
+    fun createPrintPass(
+        ownerId: String,
+        ciphertextEnvelope: ByteArray,
+        auth: AuthConfig,
+        jobId: String = "job-1",
+        ttlSeconds: Int? = null
+    ): PrintPassResult {
+        val session = createSession(CreateSessionRequest(owner_id = ownerId, ttl_seconds = ttlSeconds), auth)
+        val presign = requestEphemeralPresign(session.session_id, jobId, auth)
+        val status = uploadCiphertextToPresignedUrl(presign.url, ciphertextEnvelope)
+        return PrintPassResult(
+            sessionId = session.session_id,
+            code = session.code,
+            expiresAt = session.expires_at,
+            ephemeralKey = presign.key,
             putStatusCode = status,
             uploadedBytes = ciphertextEnvelope.size
         )

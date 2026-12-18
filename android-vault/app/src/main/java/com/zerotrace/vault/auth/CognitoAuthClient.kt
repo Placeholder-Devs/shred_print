@@ -6,6 +6,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 
 /**
  * Pure-JVM Cognito User Pool `USER_PASSWORD_AUTH` client with Slip Rule dev-header fallback support.
@@ -15,11 +16,16 @@ class CognitoAuthClient(
     private val gson: Gson = Gson(),
     private val endpointOverride: String? = null
 ) {
+    /**
+     * [userId] is the identity the backend checks: the Cognito `sub` claim for JWT
+     * sessions (API Gateway passes `sub` to ApiFn), or the dev user id in Slip Rule mode.
+     */
     data class AuthSession(
         val userId: String,
         val idToken: String?,
         val accessToken: String?,
-        val isDevAuth: Boolean
+        val isDevAuth: Boolean,
+        val username: String = userId
     )
 
     class AuthException(message: String) : IOException(message)
@@ -67,14 +73,32 @@ class CognitoAuthClient(
                 ?: throw AuthException("Cognito challenge required or missing AuthenticationResult: $respText")
             val idToken = authResult.get("IdToken")?.asString
             val accessToken = authResult.get("AccessToken")?.asString
+            val sub = (idToken ?: accessToken)?.let { subFromJwt(it) }
+                ?: throw AuthException("Cognito token is missing the 'sub' claim")
             AuthSession(
-                userId = username.trim(),
+                userId = sub,
                 idToken = idToken,
                 accessToken = accessToken,
-                isDevAuth = false
+                isDevAuth = false,
+                username = username.trim()
             )
         } finally {
             conn.disconnect()
+        }
+    }
+
+    /**
+     * Reads the `sub` claim from a JWT payload. No signature check: the token came
+     * straight from Cognito over TLS, and API Gateway verifies it on every call.
+     */
+    fun subFromJwt(jwt: String): String? {
+        val parts = jwt.split('.')
+        if (parts.size < 2) return null
+        return try {
+            val payload = String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8)
+            gson.fromJson(payload, JsonObject::class.java)?.get("sub")?.asString?.takeIf { it.isNotBlank() }
+        } catch (e: Exception) {
+            null
         }
     }
 

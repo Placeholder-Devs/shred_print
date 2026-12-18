@@ -90,6 +90,57 @@ def _http_event(
     }
 
 
+def _create_session(body=None, dev_user="user-123"):
+    payload = {"owner_id": dev_user}
+    payload.update(body or {})
+    resp = api_handler.lambda_handler(_http_event("POST", "/v1/sessions", payload, dev_user=dev_user), None)
+    assert resp["statusCode"] == 201, resp
+    return json.loads(resp["body"])
+
+
+def _presign_ephemeral(session_id, job_id="job-1", dev_user="user-123", operation="PUT"):
+    return api_handler.lambda_handler(
+        _http_event(
+            "POST",
+            "/v1/presign/ephemeral",
+            {"session_id": session_id, "job_id": job_id, "operation": operation},
+            dev_user=dev_user,
+        ),
+        None,
+    )
+
+
+def _create_ready_session(body=None, job_id="job-1"):
+    """Owner creates a session and uploads its ephemeral ciphertext (server records the key)."""
+    created = _create_session(body)
+    resp = _presign_ephemeral(created["session_id"], job_id)
+    assert resp["statusCode"] == 200, resp
+    created["ephemeral_key"] = json.loads(resp["body"])["key"]
+    return created
+
+
+def _approve(session_id, dev_user="user-123", body=None):
+    payload = {"owner_id": "user-123"}
+    payload.update(body or {})
+    return api_handler.lambda_handler(
+        _http_event(
+            "POST",
+            f"/v1/sessions/{session_id}/approve",
+            payload,
+            dev_user=dev_user,
+            path_params={"session_id": session_id},
+        ),
+        None,
+    )
+
+
+def _pickup(code, kiosk_id="kiosk-01"):
+    return api_handler.lambda_handler(
+        _http_event("POST", "/v1/sessions/pickup", {"code": code, "kiosk_id": kiosk_id}, dev_user=kiosk_id),
+        None,
+    )
+
+
 def test_health_is_public_even_without_dev_auth(aws_env, monkeypatch):
     monkeypatch.setenv("ALLOW_DEV_AUTH", "false")
     resp = api_handler.lambda_handler(
@@ -103,44 +154,28 @@ def test_auth_slip_rule_toggle(aws_env, monkeypatch):
     # When ALLOW_DEV_AUTH=false, X-ZeroTrace-Dev-Auth MUST be ignored -> 401
     monkeypatch.setenv("ALLOW_DEV_AUTH", "false")
     resp = api_handler.lambda_handler(
-        _http_event(
-            "POST",
-            "/v1/presign/vault",
-            {"user_id": "user-123", "doc_id": "doc-1", "operation": "PUT"},
-            dev_user="user-123",
-        ),
+        _http_event("POST", "/v1/sessions", {"owner_id": "user-123"}, dev_user="user-123"),
         None,
     )
     assert resp["statusCode"] == 401
 
     # With Cognito JWT claims, succeeds even when ALLOW_DEV_AUTH=false
     resp_jwt = api_handler.lambda_handler(
-        _http_event(
-            "POST",
-            "/v1/presign/vault",
-            {"user_id": "user-123", "doc_id": "doc-1", "operation": "PUT"},
-            dev_user=None,
-            jwt_sub="user-123",
-        ),
+        _http_event("POST", "/v1/sessions", {"owner_id": "user-123"}, dev_user=None, jwt_sub="user-123"),
         None,
     )
-    assert resp_jwt["statusCode"] == 200
+    assert resp_jwt["statusCode"] == 201
 
 
-def test_presign_vault_and_ephemeral(aws_env):
-    resp_put = api_handler.lambda_handler(
-        _http_event(
-            "POST",
-            "/v1/presign/vault",
-            {
-                "user_id": "user-123",
-                "doc_id": "doc-abc",
-                "operation": "PUT",
-                "content_type": "application/octet-stream",
-            },
-        ),
-        None,
-    )
+def test_cloud_vault_is_opt_in(aws_env, monkeypatch):
+    vault_body = {"user_id": "user-123", "doc_id": "doc-abc", "operation": "PUT"}
+    # Phone-Only Vault default: vault/ presign is disabled.
+    disabled = api_handler.lambda_handler(_http_event("POST", "/v1/presign/vault", vault_body), None)
+    assert disabled["statusCode"] == 404
+    assert json.loads(disabled["body"])["error"] == "cloud_vault_disabled"
+
+    monkeypatch.setenv("ENABLE_CLOUD_VAULT", "true")
+    resp_put = api_handler.lambda_handler(_http_event("POST", "/v1/presign/vault", vault_body), None)
     assert resp_put["statusCode"] == 200
     body_put = json.loads(resp_put["body"])
     assert body_put["key"] == "vault/user-123/doc-abc.zt"
@@ -171,44 +206,72 @@ def test_presign_vault_and_ephemeral(aws_env):
     )
     assert resp_bad["statusCode"] == 400
 
-    resp_eph = api_handler.lambda_handler(
-        _http_event(
-            "POST",
-            "/v1/presign/ephemeral",
-            {
-                "session_id": "sess-123",
-                "job_id": "job-456",
-                "operation": "PUT",
-                "content_type": "application/octet-stream",
-            },
-        ),
-        None,
-    )
-    assert resp_eph["statusCode"] == 200
-    body_eph = json.loads(resp_eph["body"])
-    assert body_eph["key"] == "ephemeral/sess-123/job-456.zt"
-    assert body_eph["expires_in"] == 120
+
+def test_presign_ephemeral_is_owner_scoped_put_only(aws_env):
+    created = _create_session()
+    sid = created["session_id"]
+
+    resp = _presign_ephemeral(sid, "job-456")
+    assert resp["statusCode"] == 200
+    body = json.loads(resp["body"])
+    assert body["key"] == f"ephemeral/{sid}/job-456.zt"
+    assert body["operation"] == "PUT"
+    assert body["expires_in"] == 120
+
+    # Key is recorded server-side on the session.
+    meta = api_handler._get_table().get_item(Key={"pk": f"SESSION#{sid}", "sk": "META"})["Item"]
+    assert meta["ephemeral_key"] == f"ephemeral/{sid}/job-456.zt"
+
+    # GET is never presigned here: only single-use pickup can download.
+    get_resp = _presign_ephemeral(sid, "job-456", operation="GET")
+    assert get_resp["statusCode"] == 403
+    assert json.loads(get_resp["body"])["error"] == "use_pickup"
+
+    # Another user cannot upload into (or read) this session.
+    assert _presign_ephemeral(sid, "job-x", dev_user="attacker-999")["statusCode"] == 403
+    # Unknown session / traversal
+    assert _presign_ephemeral("no-such-session")["statusCode"] == 404
+    assert _presign_ephemeral(sid, "../evil")["statusCode"] == 400
+
+    # After approval the session no longer accepts uploads.
+    assert _approve(sid)["statusCode"] == 200
+    assert _presign_ephemeral(sid, "job-late")["statusCode"] == 410
 
 
-def test_session_lifecycle_approve_and_single_use_pickup(aws_env):
-    # 1. Create session
-    create_resp = api_handler.lambda_handler(
+def test_session_ephemeral_key_cannot_be_client_chosen(aws_env):
+    resp = api_handler.lambda_handler(
         _http_event(
             "POST",
             "/v1/sessions",
-            {
-                "owner_id": "user-123",
-                "doc_key": "vault/user-123/doc-abc.zt",
-                "ephemeral_key": "ephemeral/sess-123/job-456.zt",
-                "ttl_seconds": 300,
-                "max_attempts": 5,
-            },
+            {"owner_id": "user-123", "ephemeral_key": "ephemeral/someone-else/job.zt"},
         ),
         None,
     )
-    assert create_resp["statusCode"] == 201
-    created = json.loads(create_resp["body"])
+    assert resp["statusCode"] == 400
+
+    a = _create_ready_session()
+    b = _create_ready_session()
+    # Approving with another session's object is rejected.
+    bad = _approve(a["session_id"], body={"ephemeral_key": b["ephemeral_key"]})
+    assert bad["statusCode"] == 400
+
+
+def test_default_ttl_comes_from_print_ttl_setting(aws_env, monkeypatch):
+    monkeypatch.setenv("DEFAULT_PRINT_TTL_SEC", "60")
+    before = int(time.time())
+    created = _create_session()
+    assert before + 60 <= created["expires_at"] <= int(time.time()) + 60
+
+    explicit = _create_session({"ttl_seconds": 300})
+    assert explicit["expires_at"] >= before + 300
+
+
+def test_session_lifecycle_approve_and_single_use_pickup(aws_env):
+    # 1. Create session + upload ephemeral ciphertext
+    created = _create_ready_session({"ttl_seconds": 300, "max_attempts": 5}, job_id="job-456")
     session_id = created["session_id"]
+    ephemeral_key = f"ephemeral/{session_id}/job-456.zt"
+    assert created["ephemeral_key"] == ephemeral_key
     code = created["code"]
     assert created["status"] == "PENDING"
     assert created["max_prints"] == 1
@@ -245,10 +308,7 @@ def test_session_lifecycle_approve_and_single_use_pickup(aws_env):
         _http_event(
             "POST",
             f"/v1/sessions/{session_id}/approve",
-            {
-                "owner_id": "user-123",
-                "ephemeral_key": "ephemeral/sess-123/job-456.zt",
-            },
+            {"owner_id": "user-123"},
             dev_user="user-123",
             path_params={"session_id": session_id},
         ),
@@ -270,7 +330,7 @@ def test_session_lifecycle_approve_and_single_use_pickup(aws_env):
     assert pickup1["statusCode"] == 200
     p1_body = json.loads(pickup1["body"])
     assert p1_body["session_id"] == session_id
-    assert p1_body["ephemeral_key"] == "ephemeral/sess-123/job-456.zt"
+    assert p1_body["ephemeral_key"] == ephemeral_key
     assert p1_body["expires_in"] == 60
     assert "https://" in p1_body["ephemeral_get_url"]
 
@@ -301,16 +361,7 @@ def test_pickup_unknown_code_denied_expired_and_lockout(aws_env):
     assert unknown["statusCode"] == 404
 
     # Denied session -> 410
-    c_deny = json.loads(
-        api_handler.lambda_handler(
-            _http_event(
-                "POST",
-                "/v1/sessions",
-                {"owner_id": "user-123", "ephemeral_key": "ephemeral/s/j.zt"},
-            ),
-            None,
-        )["body"]
-    )
+    c_deny = _create_ready_session()
     deny_resp = api_handler.lambda_handler(
         _http_event(
             "POST",
@@ -335,20 +386,7 @@ def test_pickup_unknown_code_denied_expired_and_lockout(aws_env):
     assert pickup_denied["statusCode"] == 410
 
     # Attempt lockout -> 403 even after approval
-    c_lock = json.loads(
-        api_handler.lambda_handler(
-            _http_event(
-                "POST",
-                "/v1/sessions",
-                {
-                    "owner_id": "user-123",
-                    "ephemeral_key": "ephemeral/s/j2.zt",
-                    "max_attempts": 2,
-                },
-            ),
-            None,
-        )["body"]
-    )
+    c_lock = _create_ready_session({"max_attempts": 2})
     for _ in range(2):
         r = api_handler.lambda_handler(
             _http_event(
@@ -382,20 +420,7 @@ def test_pickup_unknown_code_denied_expired_and_lockout(aws_env):
     assert locked_pickup["statusCode"] == 403
 
     # Expired TTL -> 410
-    c_exp = json.loads(
-        api_handler.lambda_handler(
-            _http_event(
-                "POST",
-                "/v1/sessions",
-                {
-                    "owner_id": "user-123",
-                    "ephemeral_key": "ephemeral/s/j3.zt",
-                    "ttl_seconds": 1,
-                },
-            ),
-            None,
-        )["body"]
-    )
+    c_exp = _create_ready_session({"ttl_seconds": 300})
     api_handler.lambda_handler(
         _http_event(
             "POST",
@@ -425,19 +450,7 @@ def test_pickup_unknown_code_denied_expired_and_lockout(aws_env):
 
 
 def test_atomic_concurrent_pickup(aws_env):
-    created = json.loads(
-        api_handler.lambda_handler(
-            _http_event(
-                "POST",
-                "/v1/sessions",
-                {
-                    "owner_id": "user-123",
-                    "ephemeral_key": "ephemeral/s/atomic.zt",
-                },
-            ),
-            None,
-        )["body"]
-    )
+    created = _create_ready_session()
     api_handler.lambda_handler(
         _http_event(
             "POST",
@@ -464,3 +477,21 @@ def test_atomic_concurrent_pickup(aws_env):
 
     assert statuses.count(200) == 1
     assert statuses.count(410) == 4
+
+
+def test_pickup_bound_to_paired_kiosk(aws_env):
+    created = _create_ready_session()
+    sid = created["session_id"]
+    # Simulate WsRouterFn pairing kiosk-01 over the WebSocket.
+    api_handler._get_table().update_item(
+        Key={"pk": f"SESSION#{sid}", "sk": "META"},
+        UpdateExpression="SET paired_kiosk_id = :k, paired_connection_id = :c",
+        ExpressionAttributeValues={":k": "kiosk-01", ":c": "conn-k1"},
+    )
+    assert _approve(sid)["statusCode"] == 200
+
+    intruder = _pickup(created["code"], kiosk_id="kiosk-evil")
+    assert intruder["statusCode"] == 403
+    assert json.loads(intruder["body"])["error"] == "wrong_identity"
+
+    assert _pickup(created["code"], kiosk_id="kiosk-01")["statusCode"] == 200

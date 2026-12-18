@@ -16,7 +16,6 @@ import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
 import com.zerotrace.vault.net.VaultApiClient
 import java.security.MessageDigest
-import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -38,6 +37,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var textStatus: TextView
 
     private var activeSession: CognitoAuthClient.AuthSession? = null
+
+    // One-time K_doc for the current print pass. Kept in memory only until the owner
+    // approves (Day 2: KeyWrap.wrapToBase64(pk_kiosk, key, sessionId) -> WS key-relay),
+    // then wiped. Never persisted.
+    private var pendingPass: CryptoEnvelope.EncryptedPass? = null
+    private var pendingSessionId: String? = null
     private var selectedUri: Uri? = null
     private var selectedDisplayName: String = "document"
 
@@ -130,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     activeSession = session
                     updateUploadButtonState()
-                    setStatus("Signed in via Cognito JWT as '${session.userId}'.")
+                    setStatus("Signed in via Cognito JWT as '${session.username}' (sub ${session.userId}).")
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -158,7 +163,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnEncryptUpload.isEnabled = false
-        setStatus("Reading document, encrypting with AES-256-GCM, and uploading to S3 vault/...")
+        clearPendingPass()
+        setStatus("Encrypting with a one-time AES-256-GCM key and uploading ciphertext to S3 ephemeral/...")
 
         executor.execute {
             var plaintext: ByteArray? = null
@@ -167,40 +173,39 @@ class MainActivity : AppCompatActivity() {
                 plaintext = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw IllegalStateException("Unable to open selected document URI")
 
+                // Clean Print default: the original bytes are encrypted unmodified.
                 val plaintextSha256 = sha256Hex(plaintext)
                 encrypted = CryptoEnvelope.encrypt(plaintext)
-                val envelope = encrypted.envelope
-                // Wipe raw plaintext from memory immediately after encryption
                 CryptoEnvelope.wipe(plaintext)
                 plaintext = null
 
-                val docId = "doc-${UUID.randomUUID().toString().take(8)}"
                 val authConfig = VaultApiClient.AuthConfig(
                     useDevAuthHeader = session.isDevAuth,
                     devUserId = if (session.isDevAuth) session.userId else null,
                     jwtToken = session.idToken ?: session.accessToken
                 )
-                val apiClient = VaultApiClient(baseUrl = apiBaseUrl)
-                val result = apiClient.uploadEncryptedDocumentToVault(
-                    userId = session.userId,
-                    docId = docId,
-                    ciphertextEnvelope = envelope,
+                val pass = VaultApiClient(baseUrl = apiBaseUrl).createPrintPass(
+                    ownerId = session.userId,
+                    ciphertextEnvelope = encrypted.envelope,
                     auth = authConfig
                 )
-
-                val nonceHex = encrypted.nonceHex
-                // Wipe ephemeral print-pass key once upload is complete
-                encrypted.wipeAll()
+                // Ciphertext is uploaded; drop our copy but keep K_doc for approval.
+                CryptoEnvelope.wipe(encrypted.envelope)
+                val heldPass = encrypted
+                encrypted = null
 
                 runOnUiThread {
+                    pendingPass = heldPass
+                    pendingSessionId = pass.sessionId
                     updateUploadButtonState()
                     setStatus(
-                        "Uploaded to S3 Vault!\n" +
-                            "Key: ${result.key}\n" +
-                            "PUT Status: ${result.putStatusCode}\n" +
-                            "Ciphertext Bytes: ${result.uploadedBytes}\n" +
+                        "Print Pass ready (phone-only vault, nothing stored in vault/).\n" +
+                            "Code: ${pass.code}\n" +
+                            "Expires at (epoch s): ${pass.expiresAt}\n" +
+                            "Ephemeral key: ${pass.ephemeralKey}\n" +
+                            "Ciphertext Bytes: ${pass.uploadedBytes}\n" +
                             "Plaintext SHA-256: $plaintextSha256\n" +
-                            "Nonce: $nonceHex"
+                            "K_doc held in memory until you approve the print."
                     )
                 }
             } catch (e: Exception) {
@@ -208,10 +213,16 @@ class MainActivity : AppCompatActivity() {
                 encrypted?.wipeAll()
                 runOnUiThread {
                     updateUploadButtonState()
-                    setStatus("Encrypt/Upload failed: ${e.message}")
+                    setStatus("Print Pass failed: ${e.message}")
                 }
             }
         }
+    }
+
+    private fun clearPendingPass() {
+        pendingPass?.wipeAll()
+        pendingPass = null
+        pendingSessionId = null
     }
 
     private fun updateUploadButtonState() {
@@ -239,6 +250,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        clearPendingPass()
         executor.shutdownNow()
     }
 }

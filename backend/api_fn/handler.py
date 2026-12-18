@@ -125,7 +125,26 @@ def _presign_object(
     )
 
 
+def _is_cloud_vault_enabled() -> bool:
+    """[OPTIONAL] encrypted S3 vault/ backup is opt-in; default is Phone-Only Vault."""
+    return os.environ.get("ENABLE_CLOUD_VAULT", "").strip().lower() == "true"
+
+
+def _default_print_ttl() -> int:
+    """Session TTL used when the client omits ttl_seconds (CDK context printTtlSec)."""
+    try:
+        return int(os.environ.get("DEFAULT_PRINT_TTL_SEC", "60"))
+    except ValueError:
+        return 60
+
+
 def _handle_presign_vault(body: Mapping[str, Any], caller_id: str) -> Dict[str, Any]:
+    if not _is_cloud_vault_enabled():
+        return _error_response(
+            404,
+            "cloud_vault_disabled",
+            "Cloud vault backup is disabled (Phone-Only Vault default)",
+        )
     user_id = body.get("user_id")
     doc_id = body.get("doc_id")
     operation = str(body.get("operation") or "").upper()
@@ -143,20 +162,63 @@ def _handle_presign_vault(body: Mapping[str, Any], caller_id: str) -> Dict[str, 
     return _presign_object(key, operation, content_type, expires_in)
 
 
-def _handle_presign_ephemeral(body: Mapping[str, Any], _caller_id: str) -> Dict[str, Any]:
+def _handle_presign_ephemeral(body: Mapping[str, Any], caller_id: str) -> Dict[str, Any]:
+    """Owner-only presigned PUT for a session's single ephemeral ciphertext.
+
+    Downloads are never presigned here: the only way to GET an ephemeral object is
+    the single-use /v1/sessions/pickup path. The uploaded key is recorded on the
+    session server-side so clients cannot point a session at someone else's object.
+    """
     session_id = body.get("session_id")
     job_id = body.get("job_id")
-    operation = str(body.get("operation") or "").upper()
+    operation = str(body.get("operation") or "PUT").upper()
     content_type = str(body.get("content_type") or "application/octet-stream")
 
     if not _is_safe_segment(session_id) or not _is_safe_segment(job_id):
         return _error_response(400, "invalid_request", "Valid session_id and job_id are required")
-    if operation not in ("PUT", "GET"):
-        return _error_response(400, "invalid_operation", "operation must be PUT or GET")
+    if operation == "GET":
+        return _error_response(
+            403,
+            "use_pickup",
+            "Ephemeral objects can only be downloaded via /v1/sessions/pickup",
+        )
+    if operation != "PUT":
+        return _error_response(400, "invalid_operation", "operation must be PUT")
+
+    item = _get_session_meta(session_id)
+    if not item:
+        return _error_response(404, "not_found", "Session not found")
+    if item["owner_id"] != caller_id:
+        return _error_response(403, "forbidden", "Only the session owner may upload its print job")
+
+    now = int(time.time())
+    if _is_session_gone(item, now) or item.get("status") != "PENDING":
+        return _error_response(410, "session_gone", "Session no longer accepts uploads")
+
+    key = f"ephemeral/{session_id}/{job_id}.zt"
+    try:
+        _get_table().update_item(
+            Key={"pk": f"SESSION#{session_id}", "sk": "META"},
+            UpdateExpression="SET ephemeral_key = :key",
+            ConditionExpression=(
+                "attribute_exists(pk) AND owner_id = :owner_id AND "
+                "#status = :pending AND expires_at > :now"
+            ),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":key": key,
+                ":owner_id": caller_id,
+                ":pending": "PENDING",
+                ":now": now,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return _error_response(410, "session_gone", "Session no longer accepts uploads")
+        raise
 
     expires_in = int(os.environ.get("PRESIGN_EPHEMERAL_PUT_TTL", "120"))
-    key = f"ephemeral/{session_id}/{job_id}.zt"
-    return _presign_object(key, operation, content_type, expires_in)
+    return _presign_object(key, "PUT", content_type, expires_in)
 
 
 def _handle_create_session(body: Mapping[str, Any], caller_id: str) -> Dict[str, Any]:
@@ -167,14 +229,18 @@ def _handle_create_session(body: Mapping[str, Any], caller_id: str) -> Dict[str,
         return _error_response(403, "forbidden", "owner_id must match authenticated caller")
 
     doc_key = body.get("doc_key") or ""
-    ephemeral_key = body.get("ephemeral_key") or ""
     if doc_key and (not isinstance(doc_key, str) or not doc_key.startswith(f"vault/{owner_id}/")):
         return _error_response(400, "invalid_doc_key", "doc_key must belong to owner's vault/ prefix")
-    if ephemeral_key and (not isinstance(ephemeral_key, str) or not ephemeral_key.startswith("ephemeral/")):
-        return _error_response(400, "invalid_ephemeral_key", "ephemeral_key must use ephemeral/ prefix")
+    if body.get("ephemeral_key"):
+        return _error_response(
+            400,
+            "invalid_ephemeral_key",
+            "ephemeral_key is assigned by POST /v1/presign/ephemeral after the session exists",
+        )
+    ephemeral_key = ""
 
     try:
-        ttl_seconds = int(body.get("ttl_seconds", 300))
+        ttl_seconds = int(body.get("ttl_seconds") or _default_print_ttl())
         max_attempts = int(body.get("max_attempts", 5))
     except (TypeError, ValueError):
         return _error_response(400, "invalid_request", "ttl_seconds and max_attempts must be integers")
@@ -303,8 +369,14 @@ def _handle_approve_session(
 
     ephemeral_key = body.get("ephemeral_key")
     if ephemeral_key is not None:
-        if not isinstance(ephemeral_key, str) or not ephemeral_key.startswith("ephemeral/"):
-            return _error_response(400, "invalid_ephemeral_key", "ephemeral_key must use ephemeral/ prefix")
+        if not isinstance(ephemeral_key, str) or not ephemeral_key.startswith(
+            f"ephemeral/{session_id}/"
+        ):
+            return _error_response(
+                400,
+                "invalid_ephemeral_key",
+                "ephemeral_key must be under this session's ephemeral/<session_id>/ prefix",
+            )
 
     update_expr = "SET owner_approved = :true, #status = :approved"
     expr_values: Dict[str, Any] = {
@@ -450,6 +522,12 @@ def _handle_pickup_session(body: Mapping[str, Any], _caller_id: str) -> Dict[str
     if item.get("allowed_kiosk_id") and item["allowed_kiosk_id"] != kiosk_id:
         _increment_failed_attempts(session_id)
         return _error_response(403, "wrong_identity", "Kiosk identity does not match session")
+
+    # Once a kiosk has paired over the WebSocket, only that kiosk may consume the
+    # single print (stops another code-holder racing to burn it).
+    if item.get("paired_kiosk_id") and item["paired_kiosk_id"] != kiosk_id:
+        _increment_failed_attempts(session_id)
+        return _error_response(403, "wrong_identity", "Session is paired with a different kiosk")
 
     if item.get("owner_approved") is not True:
         _increment_failed_attempts(session_id)

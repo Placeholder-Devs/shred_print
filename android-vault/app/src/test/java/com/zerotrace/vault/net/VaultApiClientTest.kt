@@ -40,6 +40,12 @@ class VaultApiClientTest {
     @Volatile
     private var lastPutBytes: ByteArray? = null
 
+    @Volatile
+    private var lastCreateSessionJson: String? = null
+
+    @Volatile
+    private var lastEphemeralPresignBody: VaultApiClient.PresignEphemeralRequest? = null
+
     @Before
     fun setUp() {
         server = MockWebServer()
@@ -66,6 +72,39 @@ class VaultApiClientTest {
                         )
                         MockResponse()
                             .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(gson.toJson(resp))
+                    }
+
+                    path == "/v1/sessions" && request.method == "POST" -> {
+                        lastCreateSessionJson = request.body.readUtf8()
+                        val resp = VaultApiClient.CreateSessionResponse(
+                            session_id = "sess-abc",
+                            code = "ZT9K2M4P",
+                            status = "PENDING",
+                            max_prints = 1,
+                            remaining_prints = 1,
+                            expires_at = 1_797_500_060L
+                        )
+                        MockResponse().setResponseCode(201)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(gson.toJson(resp))
+                    }
+
+                    path == "/v1/presign/ephemeral" && request.method == "POST" -> {
+                        val parsed = gson.fromJson(
+                            request.body.readUtf8(),
+                            VaultApiClient.PresignEphemeralRequest::class.java
+                        )
+                        lastEphemeralPresignBody = parsed
+                        val key = "ephemeral/${parsed.session_id}/${parsed.job_id}.zt"
+                        val resp = VaultApiClient.PresignVaultResponse(
+                            url = server.url("/s3-mock/$key?X-Amz-Signature=mock").toString(),
+                            key = key,
+                            operation = "PUT",
+                            expires_in = 120
+                        )
+                        MockResponse().setResponseCode(200)
                             .addHeader("Content-Type", "application/json")
                             .setBody(gson.toJson(resp))
                     }
@@ -150,6 +189,38 @@ class VaultApiClientTest {
     }
 
     @Test
+    fun printPassCreatesSessionThenUploadsToEphemeralOnly() {
+        val client = VaultApiClient(server.url("/").toString().trimEnd('/'))
+        val encrypted = CryptoEnvelope.encrypt("print me once".toByteArray(StandardCharsets.UTF_8))
+        val expected = encrypted.envelope.copyOf()
+        try {
+            val pass = client.createPrintPass(
+                ownerId = "user-123",
+                ciphertextEnvelope = encrypted.envelope,
+                auth = VaultApiClient.AuthConfig(useDevAuthHeader = true, devUserId = "user-123")
+            )
+            assertEquals("sess-abc", pass.sessionId)
+            assertEquals("ZT9K2M4P", pass.code)
+            assertEquals("ephemeral/sess-abc/job-1.zt", pass.ephemeralKey)
+            assertEquals(200, pass.putStatusCode)
+            assertArrayEquals(expected, lastPutBytes)
+
+            // Server assigns the ephemeral key and default TTL: client sends neither.
+            val createJson = gson.fromJson(requireNotNull(lastCreateSessionJson), JsonObject::class.java)
+            assertEquals("user-123", createJson.get("owner_id").asString)
+            assertTrue(!createJson.has("ephemeral_key"))
+            assertTrue(!createJson.has("ttl_seconds"))
+            assertTrue(!createJson.has("doc_key"))
+            assertEquals("sess-abc", requireNotNull(lastEphemeralPresignBody).session_id)
+            assertEquals("PUT", requireNotNull(lastEphemeralPresignBody).operation)
+            // Nothing touched the cloud vault.
+            assertNull(lastPresignBody)
+        } finally {
+            encrypted.wipeAll()
+        }
+    }
+
+    @Test
     fun optionalLiveUploadIfOutputsJsonExists() {
         val outputsFile = listOf(
             File("outputs.json"),
@@ -184,9 +255,8 @@ class VaultApiClientTest {
         }
 
         val client = VaultApiClient(httpApiUrl)
-        val result = client.uploadEncryptedDocumentToVault(
-            userId = "m4-gate-user",
-            docId = "sample-m4",
+        val result = client.createPrintPass(
+            ownerId = "m4-gate-user",
             ciphertextEnvelope = payload,
             auth = VaultApiClient.AuthConfig(
                 useDevAuthHeader = true,
@@ -194,6 +264,6 @@ class VaultApiClientTest {
             )
         )
         assertTrue(result.putStatusCode in 200..299)
-        println("LIVE_UPLOAD_KEY=${result.key}")
+        println("LIVE_PRINT_PASS_CODE=${result.code} KEY=${result.ephemeralKey}")
     }
 }

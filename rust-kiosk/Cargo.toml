@@ -2,7 +2,7 @@
 name = "zerotrace-core"
 version = "0.1.0"
 edition = "2021"
-description = "ZeroTrace memory-locked AES-256-GCM decryption, volatile wipe verification, and printer allowlist"
+description = "ZeroTrace memory-locked X25519 key unwrap, AES-256-GCM decryption, volatile wipe verification, and printer allowlist"
 
 [lib]
 name = "zerotrace_core"
@@ -14,12 +14,26 @@ path = "src/bin/zerotrace_cli.rs"
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
+getrandom = "0.2"
 hex = "0.4"
-libc = "0.2"
+hkdf = "0.12"
 sha2 = "0.10"
 thiserror = "2.0"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }

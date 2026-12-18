@@ -1,8 +1,9 @@
 """Unit tests for WsRouterFn using moto DynamoDB and mocked ApiGatewayManagementApi."""
 
+import base64
 import json
-import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -17,18 +18,23 @@ if BACKEND_DIR not in sys.path:
 
 from ws_router_fn import handler as ws_handler  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+KWRAP_VECTOR = json.loads((REPO_ROOT / "docs" / "kwrap_test_vector.json").read_text())
+TABLE = "zerotrace-ws-test"
+CODE = "ZT9K2M4P"
+
 
 @pytest.fixture
 def ws_env(monkeypatch):
     with mock_aws():
         region = "ap-south-1"
         monkeypatch.setenv("AWS_DEFAULT_REGION", region)
-        monkeypatch.setenv("TABLE_NAME", "zerotrace-ws-test")
+        monkeypatch.setenv("TABLE_NAME", TABLE)
         ws_handler._DDB_RESOURCE = None
 
         ddb = boto3.client("dynamodb", region_name=region)
         ddb.create_table(
-            TableName="zerotrace-ws-test",
+            TableName=TABLE,
             KeySchema=[
                 {"AttributeName": "pk", "KeyType": "HASH"},
                 {"AttributeName": "sk", "KeyType": "RANGE"},
@@ -45,12 +51,43 @@ def ws_env(monkeypatch):
         yield ddb, mgmt_mock
 
 
-def _ws_event(
-    route_key: str,
-    connection_id: str,
-    body=None,
-    query_params=None,
-):
+def _seed_session(ddb, session_id="sess-1", owner="u1", status="PENDING", approved=False, code=CODE, ttl=300):
+    expires_at = int(time.time()) + ttl
+    ddb.put_item(
+        TableName=TABLE,
+        Item={
+            "pk": {"S": f"SESSION#{session_id}"},
+            "sk": {"S": "META"},
+            "session_id": {"S": session_id},
+            "code": {"S": code},
+            "owner_id": {"S": owner},
+            "status": {"S": status},
+            "owner_approved": {"BOOL": approved},
+            "expires_at": {"N": str(expires_at)},
+        },
+    )
+    ddb.put_item(
+        TableName=TABLE,
+        Item={
+            "pk": {"S": f"CODE#{code}"},
+            "sk": {"S": "SESSION"},
+            "session_id": {"S": session_id},
+            "expires_at": {"N": str(expires_at)},
+        },
+    )
+
+
+def _set_status(ddb, session_id, status, approved):
+    ddb.update_item(
+        TableName=TABLE,
+        Key={"pk": {"S": f"SESSION#{session_id}"}, "sk": {"S": "META"}},
+        UpdateExpression="SET #s = :s, owner_approved = :a",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={":s": {"S": status}, ":a": {"BOOL": approved}},
+    )
+
+
+def _ws_event(route_key, connection_id, body=None, query_params=None):
     return {
         "requestContext": {
             "routeKey": route_key,
@@ -63,208 +100,229 @@ def _ws_event(
     }
 
 
+def _call(route, conn, body=None, qp=None):
+    return ws_handler.lambda_handler(_ws_event(route, conn, body, qp), None)
+
+
+def _connect_owner(conn="conn-owner", session_id="sess-1", user_id="u1"):
+    return _call("$connect", conn, qp={"session_id": session_id, "role": "owner", "user_id": user_id})
+
+
+def _connect_kiosk(conn="conn-kiosk", kiosk_id="kiosk-01"):
+    return _call("$connect", conn, qp={"role": "kiosk", "user_id": kiosk_id})
+
+
+def _pair(conn="conn-kiosk", code=CODE, kiosk_id="kiosk-01"):
+    return _call("pair", conn, {"action": "pair", "code": code, "kiosk_id": kiosk_id})
+
+
+def _last_push(mgmt_mock):
+    call = mgmt_mock.post_to_connection.call_args.kwargs
+    return call["ConnectionId"], json.loads(call["Data"].decode("utf-8"))
+
+
 def test_connect_and_disconnect_mapping(ws_env):
     ddb, _ = ws_env
-    res_conn = ws_handler.lambda_handler(
-        _ws_event(
-            "$connect",
-            "conn-owner-1",
-            query_params={
-                "session_id": "sess-1",
-                "role": "owner",
-                "user_id": "user-123",
-            },
-        ),
-        None,
-    )
-    assert res_conn["statusCode"] == 200
+    _seed_session(ddb, owner="user-123")
+    assert _connect_owner("conn-owner-1", user_id="user-123")["statusCode"] == 200
 
-    conn_item = ddb.get_item(
-        TableName="zerotrace-ws-test",
-        Key={"pk": {"S": "CONN#conn-owner-1"}, "sk": {"S": "META"}},
-    ).get("Item")
-    assert conn_item is not None
+    conn_item = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#conn-owner-1"}, "sk": {"S": "META"}}).get("Item")
     assert conn_item["session_id"]["S"] == "sess-1"
     assert conn_item["role"]["S"] == "owner"
-
-    sess_conn_item = ddb.get_item(
-        TableName="zerotrace-ws-test",
-        Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "CONN#conn-owner-1"}},
+    assert ddb.get_item(
+        TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "CONN#conn-owner-1"}}
     ).get("Item")
-    assert sess_conn_item is not None
 
-    res_disc = ws_handler.lambda_handler(
-        _ws_event("$disconnect", "conn-owner-1"), None
-    )
-    assert res_disc["statusCode"] == 200
-
+    assert _call("$disconnect", "conn-owner-1")["statusCode"] == 200
+    assert ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#conn-owner-1"}, "sk": {"S": "META"}}).get("Item") is None
     assert (
-        ddb.get_item(
-            TableName="zerotrace-ws-test",
-            Key={"pk": {"S": "CONN#conn-owner-1"}, "sk": {"S": "META"}},
-        ).get("Item")
-        is None
-    )
-    assert (
-        ddb.get_item(
-            TableName="zerotrace-ws-test",
-            Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "CONN#conn-owner-1"}},
-        ).get("Item")
+        ddb.get_item(TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "CONN#conn-owner-1"}}).get("Item")
         is None
     )
 
 
-def test_pair_approve_key_relay_in_memory_only_and_wipe_attestation(ws_env):
+def test_connect_rejects_bad_role_and_non_owner(ws_env):
+    ddb, _ = ws_env
+    _seed_session(ddb, owner="u1")
+    assert _call("$connect", "c1", qp={"session_id": "sess-1", "role": "admin", "user_id": "u1"})["statusCode"] == 403
+    assert _connect_owner("c2", user_id="attacker")["statusCode"] == 403
+    assert _connect_owner("c3", session_id="no-such-session")["statusCode"] == 403
+    # Kiosks cannot attach to a session at connect time, even if they name one.
+    _call("$connect", "c4", qp={"session_id": "sess-1", "role": "kiosk", "user_id": "k"})
+    item = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#c4"}, "sk": {"S": "META"}})["Item"]
+    assert item["session_id"]["S"] == ""
+
+
+def test_full_zero_knowledge_relay_flow(ws_env):
     ddb, mgmt_mock = ws_env
+    _seed_session(ddb)
+    _connect_owner()
+    _connect_kiosk()
 
-    # Pre-seed SESSION#sess-1 META item to verify wipe-attestation updates it
-    ddb.put_item(
-        TableName="zerotrace-ws-test",
-        Item={
-            "pk": {"S": "SESSION#sess-1"},
-            "sk": {"S": "META"},
-            "status": {"S": "CONSUMED"},
-        },
-    )
-
-    # Connect owner and kiosk
-    ws_handler.lambda_handler(
-        _ws_event(
-            "$connect",
-            "conn-owner",
-            query_params={"session_id": "sess-1", "role": "owner", "user_id": "u1"},
-        ),
-        None,
-    )
-    ws_handler.lambda_handler(
-        _ws_event(
-            "$connect",
-            "conn-kiosk",
-            query_params={"role": "kiosk", "user_id": "kiosk-01"},
-        ),
-        None,
-    )
-
-    # Pair kiosk into sess-1
-    pair_res = ws_handler.lambda_handler(
-        _ws_event(
-            "pair",
-            "conn-kiosk",
-            body={
-                "action": "pair",
-                "session_id": "sess-1",
-                "code": "ZT9K2M4P",
-                "kiosk_id": "kiosk-01",
-            },
-        ),
-        None,
-    )
+    # 1. Kiosk pairs with the code; both sides are told the session_id.
+    pair_res = _pair()
     assert pair_res["statusCode"] == 200
     assert json.loads(pair_res["body"])["pushed"] == 2
+    assert _last_push(mgmt_mock)[1] == {"event": "session.paired", "session_id": "sess-1", "kiosk_id": "kiosk-01"}
 
-    # Owner sends approve
-    approve_res = ws_handler.lambda_handler(
-        _ws_event(
-            "approve",
-            "conn-owner",
-            body={"action": "approve", "session_id": "sess-1", "owner_id": "u1"},
-        ),
-        None,
+    # 2. Kiosk sends pk_kiosk + printer class -> owner only.
+    pk_b64 = KWRAP_VECTOR["pk_kiosk_b64"]
+    res = _call(
+        "kiosk-pubkey",
+        "conn-kiosk",
+        {"action": "kiosk-pubkey", "pk_kiosk_b64": pk_b64, "printer_class": "Direct RAM-Only IPP", "printer_name": "HP M404"},
     )
+    assert res["statusCode"] == 200
+    target, payload = _last_push(mgmt_mock)
+    assert target == "conn-owner"
+    assert payload["event"] == "kiosk.pubkey"
+    assert payload["pk_kiosk_b64"] == pk_b64
+    assert payload["printer_class"] == "Direct RAM-Only IPP"
+
+    # 3. Key relay before HTTP approval is refused.
+    blob_b64 = KWRAP_VECTOR["wrapped_key_b64"]
+    early = _call("key-relay", "conn-owner", {"action": "key-relay", "session_id": "sess-1", "wrapped_key_b64": blob_b64})
+    assert early["statusCode"] == 409
+
+    # 4. Owner approves (HTTP sets APPROVED) and relays the KWRAP-v1 blob -> paired kiosk only.
+    _set_status(ddb, "sess-1", "APPROVED", True)
+    approve_res = _call("approve", "conn-owner", {"action": "approve", "session_id": "sess-1"})
     assert approve_res["statusCode"] == 200
-    last_call = mgmt_mock.post_to_connection.call_args.kwargs
-    assert last_call["ConnectionId"] == "conn-kiosk"
-    assert json.loads(last_call["Data"].decode("utf-8")) == {
-        "event": "session.approved",
-        "session_id": "sess-1",
-    }
+    assert _last_push(mgmt_mock) == ("conn-kiosk", {"event": "session.approved", "session_id": "sess-1"})
 
-    # Owner sends key-relay -> pushed to kiosk ONLY, NEVER persisted in DDB
-    ephemeral_wrapped_b64 = "WRAPPED_KEY_MATERIAL_NEVER_PERSIST"
-    test_nonce_hex = "aabbccddeeff001122334455"
-    relay_res = ws_handler.lambda_handler(
-        _ws_event(
-            "key-relay",
-            "conn-owner",
-            body={
-                "action": "key-relay",
-                "session_id": "sess-1",
-                "wrapped_key_b64": ephemeral_wrapped_b64,
-                "nonce_hex": test_nonce_hex,
-            },
-        ),
-        None,
+    relay = _call("key-relay", "conn-owner", {"action": "key-relay", "session_id": "sess-1", "wrapped_key_b64": blob_b64})
+    assert relay["statusCode"] == 200
+    assert _last_push(mgmt_mock) == (
+        "conn-kiosk",
+        {"event": "key.relayed", "session_id": "sess-1", "wrapped_key_b64": blob_b64},
     )
-    assert relay_res["statusCode"] == 200
-    relay_call = mgmt_mock.post_to_connection.call_args.kwargs
-    assert relay_call["ConnectionId"] == "conn-kiosk"
-    assert json.loads(relay_call["Data"].decode("utf-8")) == {
-        "event": "key.relayed",
-        "session_id": "sess-1",
-        "wrapped_key_b64": ephemeral_wrapped_b64,
-        "nonce_hex": test_nonce_hex,
-    }
 
-    # Scan entire DDB table to prove key material was NEVER persisted
-    all_items = ddb.scan(TableName="zerotrace-ws-test").get("Items", [])
-    serialized = json.dumps(all_items)
-    assert ephemeral_wrapped_b64 not in serialized
-    assert test_nonce_hex not in serialized
+    # Key material must NEVER be persisted.
+    serialized = json.dumps(ddb.scan(TableName=TABLE).get("Items", []))
+    assert blob_b64 not in serialized
+    assert pk_b64 not in serialized
 
-    # Kiosk sends wipe-attestation -> updates SESSION#sess-1 META to WIPED and pushes to owner
-    wipe_res = ws_handler.lambda_handler(
-        _ws_event(
-            "wipe-attestation",
-            "conn-kiosk",
-            body={
-                "action": "wipe-attestation",
-                "session_id": "sess-1",
-                "kiosk_id": "kiosk-01",
-                "wiped_bytes": 1024,
-                "verified_zero": True,
-                "sha256_hex": "deadbeef",
-            },
-        ),
-        None,
+    # 5. Kiosk wipe attestation -> stored as edge_attested, pushed to owner.
+    _set_status(ddb, "sess-1", "CONSUMED", True)
+    wipe = _call(
+        "wipe-attestation",
+        "conn-kiosk",
+        {
+            "action": "wipe-attestation",
+            "session_id": "sess-1",
+            "wiped_bytes": 1024,
+            "verified_zero": True,
+            "key_pinned": True,
+            "buffer_pinned": False,
+            "sha256_hex": "deadbeef",
+        },
     )
-    assert wipe_res["statusCode"] == 200
-    wipe_call = mgmt_mock.post_to_connection.call_args.kwargs
-    assert wipe_call["ConnectionId"] == "conn-owner"
-    assert json.loads(wipe_call["Data"].decode("utf-8")) == {
+    assert wipe["statusCode"] == 200
+    target, payload = _last_push(mgmt_mock)
+    assert target == "conn-owner"
+    assert payload == {
         "event": "wipe.attested",
         "session_id": "sess-1",
         "kiosk_id": "kiosk-01",
         "wiped_bytes": 1024,
         "verified_zero": True,
+        "key_pinned": True,
+        "buffer_pinned": False,
         "sha256_hex": "deadbeef",
     }
+    meta = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "META"}})["Item"]
+    assert meta["status"]["S"] == "WIPED"
+    ea = meta["edge_attested"]["M"]
+    assert ea["kiosk_wipe_reported"]["BOOL"] is True
+    assert ea["key_pinned"]["BOOL"] is True
+    assert ea["buffer_pinned"]["BOOL"] is False
+    assert "deadbeef" not in json.dumps(meta), "plaintext hash must not be stored"
 
-    session_meta = ddb.get_item(
-        TableName="zerotrace-ws-test",
-        Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "META"}},
-    )["Item"]
-    assert session_meta["status"]["S"] == "WIPED"
-    assert session_meta["verified_zero"]["BOOL"] is True
+
+def test_pairing_rules(ws_env):
+    ddb, _ = ws_env
+    _seed_session(ddb)
+    _connect_owner()
+    _connect_kiosk("conn-k1", "kiosk-01")
+    _connect_kiosk("conn-k2", "kiosk-02")
+
+    assert _pair("conn-k1", code="ZT000000")["statusCode"] == 404
+    # Owners cannot pair as a kiosk.
+    assert _call("pair", "conn-owner", {"action": "pair", "code": CODE})["statusCode"] == 403
+    # Unknown connection ids are rejected.
+    assert _pair("conn-ghost")["statusCode"] == 403
+
+    assert _pair("conn-k1", kiosk_id="kiosk-01")["statusCode"] == 200
+    # A second kiosk holding the code cannot hijack the session.
+    assert _pair("conn-k2", kiosk_id="kiosk-02")["statusCode"] == 409
+
+    # After the paired kiosk drops, a kiosk may pair again.
+    _call("$disconnect", "conn-k1")
+    assert _pair("conn-k2", kiosk_id="kiosk-02")["statusCode"] == 200
+
+    # Denied sessions cannot be paired.
+    _seed_session(ddb, session_id="sess-d", status="DENIED", code="ZTDENIED")
+    _connect_kiosk("conn-k3", "kiosk-03")
+    assert _pair("conn-k3", code="ZTDENIED", kiosk_id="kiosk-03")["statusCode"] == 410
+
+
+def test_role_and_payload_enforcement(ws_env):
+    ddb, mgmt_mock = ws_env
+    _seed_session(ddb, status="APPROVED", approved=True)
+    _connect_owner()
+    _connect_kiosk("conn-kiosk", "kiosk-01")
+    _connect_kiosk("conn-other", "kiosk-02")
+    _pair("conn-kiosk")
+    mgmt_mock.post_to_connection.reset_mock()
+
+    blob_b64 = KWRAP_VECTOR["wrapped_key_b64"]
+    # A kiosk cannot relay keys; an unpaired kiosk cannot send pubkeys or attestations.
+    assert _call("key-relay", "conn-kiosk", {"action": "key-relay", "wrapped_key_b64": blob_b64})["statusCode"] == 403
+    assert (
+        _call("kiosk-pubkey", "conn-other", {"action": "kiosk-pubkey", "pk_kiosk_b64": KWRAP_VECTOR["pk_kiosk_b64"], "printer_class": "Unknown"})[
+            "statusCode"
+        ]
+        == 403
+    )
+    assert _call("wipe-attestation", "conn-other", {"action": "wipe-attestation", "verified_zero": True})["statusCode"] == 403
+    # Owner cannot forge a kiosk wipe attestation.
+    assert _call("wipe-attestation", "conn-owner", {"action": "wipe-attestation", "verified_zero": True})["statusCode"] == 403
+
+    # Malformed payloads.
+    bad_pk = base64.b64encode(b"\x01" * 31).decode()
+    assert _call("kiosk-pubkey", "conn-kiosk", {"action": "kiosk-pubkey", "pk_kiosk_b64": bad_pk, "printer_class": "Unknown"})["statusCode"] == 400
+    assert (
+        _call("kiosk-pubkey", "conn-kiosk", {"action": "kiosk-pubkey", "pk_kiosk_b64": KWRAP_VECTOR["pk_kiosk_b64"], "printer_class": "Print to PDF"})[
+            "statusCode"
+        ]
+        == 400
+    )
+    not_kwrap = base64.b64encode(b"\x02" + b"\x00" * 92).decode()
+    assert _call("key-relay", "conn-owner", {"action": "key-relay", "wrapped_key_b64": not_kwrap})["statusCode"] == 400
+    assert _call("key-relay", "conn-owner", {"action": "key-relay", "wrapped_key_b64": "WRAPPED!!"})["statusCode"] == 400
+
+    # Nothing was relayed by any rejected call.
+    assert mgmt_mock.post_to_connection.call_count == 0
+
+
+def test_wipe_attestation_cannot_overwrite_denied_session(ws_env):
+    ddb, _ = ws_env
+    _seed_session(ddb)
+    _connect_kiosk()
+    _pair()
+    _set_status(ddb, "sess-1", "DENIED", False)
+    res = _call("wipe-attestation", "conn-kiosk", {"action": "wipe-attestation", "verified_zero": True})
+    assert res["statusCode"] == 409
+    meta = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "META"}})["Item"]
+    assert meta["status"]["S"] == "DENIED"
 
 
 def test_stale_connection_cleaned_up_on_gone_exception(ws_env):
     ddb, mgmt_mock = ws_env
-    ws_handler.lambda_handler(
-        _ws_event(
-            "$connect",
-            "conn-stale",
-            query_params={"session_id": "sess-2", "role": "kiosk", "user_id": "k1"},
-        ),
-        None,
-    )
-    ws_handler.lambda_handler(
-        _ws_event(
-            "$connect",
-            "conn-owner-2",
-            query_params={"session_id": "sess-2", "role": "owner", "user_id": "u2"},
-        ),
-        None,
-    )
+    _seed_session(ddb, owner="u2")
+    _connect_owner("conn-owner-2", user_id="u2")
+    _connect_kiosk("conn-stale", "k1")
+    _pair("conn-stale", kiosk_id="k1")
 
     mgmt_mock.post_to_connection.side_effect = ClientError(
         {
@@ -274,21 +332,7 @@ def test_stale_connection_cleaned_up_on_gone_exception(ws_env):
         "PostToConnection",
     )
 
-    res = ws_handler.lambda_handler(
-        _ws_event(
-            "approve",
-            "conn-owner-2",
-            body={"action": "approve", "session_id": "sess-2", "owner_id": "u2"},
-        ),
-        None,
-    )
+    res = _call("approve", "conn-owner-2", {"action": "approve", "session_id": "sess-1"})
     assert res["statusCode"] == 200
     assert json.loads(res["body"])["pushed"] == 0
-    # Stale connection should be removed from DDB
-    assert (
-        ddb.get_item(
-            TableName="zerotrace-ws-test",
-            Key={"pk": {"S": "CONN#conn-stale"}, "sk": {"S": "META"}},
-        ).get("Item")
-        is None
-    )
+    assert ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#conn-stale"}, "sk": {"S": "META"}}).get("Item") is None

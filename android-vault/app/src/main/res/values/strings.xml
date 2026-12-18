@@ -9,9 +9,9 @@
     <string name="cognito_username_hint">Cognito Username / Email</string>
     <string name="cognito_password_hint">Cognito Password</string>
     <string name="btn_sign_in">Sign In</string>
-    <string name="vault_section_title">2. Encrypt &amp; Upload to S3 Vault</string>
+    <string name="vault_section_title">2. Encrypt &amp; Create Print Pass</string>
     <string name="api_url_hint">HTTP API Base URL (outputs.json HttpApiUrl)</string>
     <string name="btn_pick_doc">Pick PDF or Image</string>
-    <string name="btn_encrypt_upload">Encrypt (.zt) &amp; Upload to Vault</string>
+    <string name="btn_encrypt_upload">Encrypt (.zt) &amp; Create Print Pass</string>
     <string name="status_idle">Status: Signed out. Pick auth mode and sign in.</string>
 </resources>

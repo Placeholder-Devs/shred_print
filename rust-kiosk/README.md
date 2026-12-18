@@ -6,13 +6,17 @@ This crate is **strictly decoupled from AWS SDKs** (`aws-sdk-*`, `rusoto`, etc.)
 
 ## Modules
 
-- `src/locked_mem.rs` (`LockedBuffer`, `check_memlock_limit`, `get_memlock_limit`):
-  - Allocates fixed-size `Box<[u8]>` buffers (never reallocates after locking) and locks pages into physical RAM via `libc::mlock` **before** sensitive plaintext is written.
-  - Implements `zeroize::Zeroize` and wipes memory **before** calling `libc::munlock` in `Drop` (never uses `slice::fill(0)`).
-  - Inspects `RLIMIT_MEMLOCK` via `libc::getrlimit` and returns actionable remediation steps if insufficient.
+- `src/locked_mem.rs` (`LockedBuffer`, `check_memlock_limit`, `get_memlock_limit`, `page_size`):
+  - Allocates **page-aligned** buffers rounded up to whole pages, so two secrets never share a page (OS page locks do not nest: unlocking one buffer would otherwise unlock its neighbour).
+  - Locks pages with `libc::mlock` (Unix) or `VirtualLock` (Windows; grows the working set with `SetProcessWorkingSetSize` on `ERROR_WORKING_SET_QUOTA` and retries) **before** sensitive data is written.
+  - `new_zeroed` / `from_slice` fail if locking fails; `new_zeroed_best_effort` / `from_slice_best_effort` never fail and report the truth via `has_os_mlock()` (honest `key_pinned` / `buffer_pinned` telemetry).
+  - `Drop` zeroizes the whole page range **before** unlocking and freeing.
+- `src/kwrap.rs` (`KioskKeypair`, `wrap_k_doc`, `wrap_k_doc_with`):
+  - KWRAP-v1 (see root README §1b): ephemeral X25519 secret generated straight into a locked buffer; `unwrap_k_doc_b64` derives `K_wrap` (HKDF-SHA256) and decrypts `K_doc` into locked buffers; `wipe_secret()` zeroes and verifies the secret.
+  - Rejects low-order sender keys, wrong `session_id` (AAD), tampering, bad version/length.
 - `src/crypto.rs` (`decrypt_envelope`):
   - Enforces the frozen Day-1 binary envelope format: `12B nonce || ciphertext || 16B GCM tag` (`>= 28` bytes, empty AAD).
-  - Copies ciphertext into a pre-locked `LockedBuffer` and calls `Aes256Gcm::decrypt_in_place_detached` so plaintext never touches unlocked heap memory.
+  - Copies ciphertext into a best-effort locked `LockedBuffer` and calls `Aes256Gcm::decrypt_in_place_detached`. Whole documents can exceed OS lock quotas, so report `has_os_mlock()` as `buffer_pinned`.
   - On authentication failure, `LockedBuffer` is zeroized and unlocked in `Drop`.
 - `src/wipe.rs` (`verify_wiped`, `verify_all_zero_volatile`):
   - Calls `zeroize::Zeroize::zeroize` and verifies every byte equals `0x00` using `core::ptr::read_volatile` wrapped in `std::hint::black_box` to prevent LLVM dead-store elimination.
@@ -73,6 +77,15 @@ cargo run -- decrypt-verify \
 Outputs:
 ```text
 DECRYPTED_SHA256=<lowercase-sha256-hex>
+BUFFER_PINNED=<true|false>
 WIPE_VERIFIED=0x00
 ```
-Exits `0` only if decryption succeeds, `mlock` is active, `--expect-sha256` (if supplied) matches, and volatile `0x00` wipe verification passes.
+Exits `0` only if decryption succeeds, `--expect-sha256` (if supplied) matches, and volatile `0x00` wipe verification passes. `BUFFER_PINNED` reports honestly whether the plaintext pages were OS-locked.
+
+### Run `zerotrace-cli gate` (live Day-1 zero-knowledge gate)
+
+```bash
+cargo run -- gate --input /tmp/zt_gate.zt --session-id gate-session [--expect-sha256 <hex>]
+```
+
+Prints `PK_KIOSK_B64=` and `KEY_PINNED=`, waits for one KWRAP-v1 `wrapped_key_b64` line on stdin, then reads the envelope, unwraps `K_doc`, decrypts, and prints `DECRYPTED_SHA256=`, `KDOC_PINNED=`, `BUFFER_PINNED=`, `WIPE_VERIFIED=0x00`. See the root README for the paired Android command.

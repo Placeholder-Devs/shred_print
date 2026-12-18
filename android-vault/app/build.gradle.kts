@@ -38,6 +38,13 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        resources {
+            // bcprov and jspecify both ship this OSGi manifest; it is unused on Android.
+            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -66,6 +73,8 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.12.3")
     implementation("androidx.constraintlayout:constraintlayout:2.2.1")
     implementation("com.google.code.gson:gson:2.11.0")
+    // RFC 7748 X25519 for KWRAP-v1 (platform XDH is unavailable on minSdk 26)
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
