@@ -4,9 +4,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.View
+import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -14,7 +16,10 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
+import com.zerotrace.vault.crypto.KeyWrap
+import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
+import com.zerotrace.vault.ui.PrinterPolicy
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
@@ -43,6 +48,8 @@ class MainActivity : AppCompatActivity() {
     // then wiped. Never persisted.
     private var pendingPass: CryptoEnvelope.EncryptedPass? = null
     private var pendingSessionId: String? = null
+    private var ownerWsClient: OwnerWebSocketClient? = null
+    private var approveDialog: AlertDialog? = null
     private var selectedUri: Uri? = null
     private var selectedDisplayName: String = "document"
 
@@ -207,6 +214,7 @@ class MainActivity : AppCompatActivity() {
                             "Plaintext SHA-256: $plaintextSha256\n" +
                             "K_doc held in memory until you approve the print."
                     )
+                    connectOwnerWebSocket(pass.sessionId, session)
                 }
             } catch (e: Exception) {
                 CryptoEnvelope.wipe(plaintext)
@@ -219,7 +227,211 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun connectOwnerWebSocket(sessionId: String, session: CognitoAuthClient.AuthSession) {
+        val accessToken = session.accessToken?.takeIf { it.isNotBlank() } ?: run {
+            appendStatus("WebSocket not started: Cognito access token is required.")
+            return
+        }
+        ownerWsClient?.close()
+        val wsClient = OwnerWebSocketClient(
+            wsBaseUrl = BuildConfig.WS_URL,
+            sessionId = sessionId,
+            accessToken = accessToken,
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onConnected() {
+                    runOnUiThread {
+                        appendStatus("WebSocket connected. Waiting for kiosk to pair...")
+                    }
+                }
+
+                override fun onSessionPaired(event: OwnerWebSocketClient.SessionPairedEvent) {
+                    runOnUiThread {
+                        appendStatus("Kiosk paired (${event.kioskId}). Waiting for kiosk public key...")
+                    }
+                }
+
+                override fun onKioskPubkey(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+                    runOnUiThread {
+                        appendStatus("Kiosk public key received (${event.printerName} — ${event.printerClass}).")
+                        showApprovePrintDialog(event)
+                    }
+                }
+
+                override fun onWipeAttested(event: OwnerWebSocketClient.WipeAttestedEvent) {
+                    runOnUiThread {
+                        appendStatus(event.toStatusText())
+                        ownerWsClient?.close()
+                        ownerWsClient = null
+                        pendingSessionId = null
+                    }
+                }
+
+                override fun onRejected(statusCode: Int, message: String) {
+                    runOnUiThread {
+                        appendStatus(message)
+                    }
+                }
+
+                override fun onReconnecting(attempt: Int, delayMs: Long) {
+                    runOnUiThread {
+                        appendStatus("WebSocket disconnected; reconnecting (attempt $attempt in ${delayMs}ms)...")
+                    }
+                }
+
+                override fun onError(message: String) {
+                    runOnUiThread {
+                        appendStatus("WebSocket error: $message")
+                    }
+                }
+            }
+        )
+        ownerWsClient = wsClient
+        wsClient.connect()
+    }
+
+    private fun showApprovePrintDialog(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+        approveDialog?.dismiss()
+        val dialogView = layoutInflater.inflate(R.layout.dialog_approve_print, null)
+        val textPrinterName = dialogView.findViewById<TextView>(R.id.textPrinterName)
+        val textPrinterClass = dialogView.findViewById<TextView>(R.id.textPrinterClass)
+        val textPrinterWarning = dialogView.findViewById<TextView>(R.id.textPrinterWarning)
+        val btnApprove = dialogView.findViewById<MaterialButton>(R.id.btnApprovePrint)
+        val btnDeny = dialogView.findViewById<MaterialButton>(R.id.btnDenyPrint)
+
+        textPrinterName.text = "Printer: ${event.printerName}"
+        textPrinterClass.text = "Class: ${event.printerClass}"
+
+        val warning = PrinterPolicy.warningMessage(event.printerClass)
+        if (warning != null) {
+            textPrinterWarning.text = warning
+            textPrinterWarning.visibility = View.VISIBLE
+        } else {
+            textPrinterWarning.visibility = View.GONE
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogView)
+            .setCancelable(false)
+            .create()
+
+        btnApprove.setOnClickListener {
+            btnApprove.isEnabled = false
+            btnDeny.isEnabled = false
+            handleApprovePrint(event, dialog)
+        }
+        btnDeny.setOnClickListener {
+            btnApprove.isEnabled = false
+            btnDeny.isEnabled = false
+            handleDenyPrint(dialog)
+        }
+
+        dialog.show()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        approveDialog = dialog
+    }
+
+    private fun handleApprovePrint(
+        event: OwnerWebSocketClient.KioskPubkeyEvent,
+        dialog: AlertDialog
+    ) {
+        val session = activeSession
+        val pass = pendingPass
+        val sessionId = pendingSessionId
+        val wsClient = ownerWsClient
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+
+        if (session == null || pass == null || sessionId == null || wsClient == null || apiBaseUrl.isEmpty()) {
+            dialog.dismiss()
+            appendStatus("Approve failed: missing active session or print pass.")
+            return
+        }
+
+        appendStatus("Approving print pass and relaying wrapped key...")
+        executor.execute {
+            try {
+                val authConfig = VaultApiClient.AuthConfig(
+                    useDevAuthHeader = session.isDevAuth,
+                    devUserId = if (session.isDevAuth) session.userId else null,
+                    jwtToken = session.idToken ?: session.accessToken
+                )
+                VaultApiClient(baseUrl = apiBaseUrl).approveSession(
+                    sessionId = sessionId,
+                    request = VaultApiClient.ApproveSessionRequest(owner_id = session.userId),
+                    auth = authConfig
+                )
+                val wrappedKeyB64 = KeyWrap.wrapToBase64(event.pkKioskB64, pass.key, sessionId)
+                val sent = wsClient.sendKeyRelay(wrappedKeyB64)
+                if (!sent) {
+                    throw IllegalStateException("WebSocket is not connected; unable to send key-relay.")
+                }
+                pass.wipeAll()
+                runOnUiThread {
+                    pendingPass = null
+                    approveDialog = null
+                    dialog.dismiss()
+                    appendStatus(
+                        "Approved print for ${event.printerName} and relayed KWRAP-v1 key. " +
+                            "K_doc wiped from memory. Waiting for kiosk wipe attestation..."
+                    )
+                }
+            } catch (e: Exception) {
+                pass.wipeAll()
+                runOnUiThread {
+                    pendingPass = null
+                    approveDialog = null
+                    dialog.dismiss()
+                    appendStatus("Approve failed: ${e.message}. K_doc wiped.")
+                }
+            }
+        }
+    }
+
+    private fun handleDenyPrint(dialog: AlertDialog) {
+        val session = activeSession
+        val sessionId = pendingSessionId
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+
+        // Wipe K_doc immediately before network call.
+        pendingPass?.wipeAll()
+        pendingPass = null
+        approveDialog = null
+        dialog.dismiss()
+        appendStatus("Denying print pass and wiping K_doc...")
+
+        executor.execute {
+            var denyError: String? = null
+            if (session != null && sessionId != null && apiBaseUrl.isNotEmpty()) {
+                try {
+                    val authConfig = VaultApiClient.AuthConfig(
+                        useDevAuthHeader = session.isDevAuth,
+                        devUserId = if (session.isDevAuth) session.userId else null,
+                        jwtToken = session.idToken ?: session.accessToken
+                    )
+                    VaultApiClient(baseUrl = apiBaseUrl).denySession(
+                        sessionId = sessionId,
+                        request = VaultApiClient.DenySessionRequest(owner_id = session.userId),
+                        auth = authConfig
+                    )
+                } catch (e: Exception) {
+                    denyError = e.message
+                }
+            }
+            runOnUiThread {
+                clearPendingPass()
+                if (denyError == null) {
+                    appendStatus("Print denied. K_doc wiped and WebSocket closed.")
+                } else {
+                    appendStatus("Print deny request failed ($denyError). K_doc wiped and WebSocket closed.")
+                }
+            }
+        }
+    }
+
     private fun clearPendingPass() {
+        approveDialog?.dismiss()
+        approveDialog = null
+        ownerWsClient?.close()
+        ownerWsClient = null
         pendingPass?.wipeAll()
         pendingPass = null
         pendingSessionId = null
@@ -231,6 +443,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun setStatus(message: String) {
         textStatus.text = message
+    }
+
+    private fun appendStatus(line: String) {
+        val current = textStatus.text?.toString().orEmpty()
+        textStatus.text = if (current.isBlank()) line else "$current\n$line"
     }
 
     private fun queryDisplayName(uri: Uri): String {
