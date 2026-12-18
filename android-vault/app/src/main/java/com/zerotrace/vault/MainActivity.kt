@@ -4,9 +4,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.View
+import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
@@ -16,6 +18,7 @@ import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
 import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
+import com.zerotrace.vault.ui.PrinterPolicy
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
@@ -45,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingPass: CryptoEnvelope.EncryptedPass? = null
     private var pendingSessionId: String? = null
     private var ownerWsClient: OwnerWebSocketClient? = null
+    private var approveDialog: AlertDialog? = null
     private var selectedUri: Uri? = null
     private var selectedDisplayName: String = "document"
 
@@ -248,6 +252,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onKioskPubkey(event: OwnerWebSocketClient.KioskPubkeyEvent) {
                     runOnUiThread {
                         appendStatus("Kiosk public key received (${event.printerName} — ${event.printerClass}).")
+                        showApprovePrintDialog(event)
                     }
                 }
 
@@ -282,7 +287,63 @@ class MainActivity : AppCompatActivity() {
         wsClient.connect()
     }
 
+    private fun showApprovePrintDialog(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+        approveDialog?.dismiss()
+        val dialogView = layoutInflater.inflate(R.layout.dialog_approve_print, null)
+        val textPrinterName = dialogView.findViewById<TextView>(R.id.textPrinterName)
+        val textPrinterClass = dialogView.findViewById<TextView>(R.id.textPrinterClass)
+        val textPrinterWarning = dialogView.findViewById<TextView>(R.id.textPrinterWarning)
+        val btnApprove = dialogView.findViewById<MaterialButton>(R.id.btnApprovePrint)
+        val btnDeny = dialogView.findViewById<MaterialButton>(R.id.btnDenyPrint)
+
+        textPrinterName.text = "Printer: ${event.printerName}"
+        textPrinterClass.text = "Class: ${event.printerClass}"
+
+        val warning = PrinterPolicy.warningMessage(event.printerClass)
+        if (warning != null) {
+            textPrinterWarning.text = warning
+            textPrinterWarning.visibility = View.VISIBLE
+        } else {
+            textPrinterWarning.visibility = View.GONE
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogView)
+            .setCancelable(false)
+            .create()
+
+        btnApprove.setOnClickListener {
+            btnApprove.isEnabled = false
+            btnDeny.isEnabled = false
+            handleApprovePrint(event, dialog)
+        }
+        btnDeny.setOnClickListener {
+            btnApprove.isEnabled = false
+            btnDeny.isEnabled = false
+            handleDenyPrint(dialog)
+        }
+
+        dialog.show()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        approveDialog = dialog
+    }
+
+    private fun handleApprovePrint(
+        event: OwnerWebSocketClient.KioskPubkeyEvent,
+        dialog: AlertDialog
+    ) {
+        dialog.dismiss()
+        appendStatus("Approve tapped for ${event.printerName}.")
+    }
+
+    private fun handleDenyPrint(dialog: AlertDialog) {
+        dialog.dismiss()
+        appendStatus("Deny tapped.")
+    }
+
     private fun clearPendingPass() {
+        approveDialog?.dismiss()
+        approveDialog = null
         ownerWsClient?.close()
         ownerWsClient = null
         pendingPass?.wipeAll()
