@@ -3,11 +3,15 @@
 Trust model:
 - A connection's role (`owner` | `kiosk`) and session binding come from the
   server-side CONN# item, never from message bodies.
-- Owners connect with `?session_id=&role=owner&user_id=`; `user_id` must equal
-  the session owner. Until a Cognito `$connect` authorizer is attached this is
-  self-asserted, i.e. the same trust level as the X-ZeroTrace-Dev-Auth header.
-- Kiosks connect with `?role=kiosk&user_id=<kiosk_id>` and join a session only by
-  `pair`-ing with the release code. The first kiosk to pair wins; others get 409.
+- Identity on `$connect`: with ALLOW_DEV_AUTH != "true" the caller must pass
+  `?token=<Cognito access token>`; it is verified with Cognito GetUser (issuer
+  and client_id pinned) and the identity is the token's `sub`. Only in dev mode
+  is `?user_id=` self-asserted (same trust as the X-ZeroTrace-Dev-Auth header).
+- Owners connect with `?session_id=&role=owner`; their identity must equal the
+  session owner.
+- Kiosks connect with `?role=kiosk` and join a session only by `pair`-ing with
+  the release code, as themselves (kiosk_id = connection identity). The first
+  kiosk to pair wins; others get 409.
 - Key material (`pk_kiosk_b64`, `wrapped_key_b64`) is relayed in memory only and
   is NEVER written to DynamoDB or S3.
 """
@@ -36,6 +40,7 @@ KWRAP_BLOB_LEN = 93  # 0x01 || sender_epk(32) || nonce(12) || ct(32) || tag(16)
 _GONE_STATUSES = ("DENIED", "WIPED", "EXPIRED")
 
 _DDB_RESOURCE = None
+_COGNITO_CLIENT = None
 
 
 def _get_table():
@@ -43,6 +48,64 @@ def _get_table():
     if _DDB_RESOURCE is None:
         _DDB_RESOURCE = boto3.resource("dynamodb")
     return _DDB_RESOURCE.Table(os.environ["TABLE_NAME"])
+
+
+def _get_cognito_client():
+    global _COGNITO_CLIENT
+    if _COGNITO_CLIENT is None:
+        _COGNITO_CLIENT = boto3.client("cognito-idp")
+    return _COGNITO_CLIENT
+
+
+def _is_dev_auth_enabled() -> bool:
+    """Same rule as ApiFn: only the literal "true" enables self-asserted user_id."""
+    return os.environ.get("ALLOW_DEV_AUTH", "false").strip().lower() == "true"
+
+
+def _unverified_jwt_claims(token: str) -> Optional[Dict[str, Any]]:
+    """Decode a JWT payload WITHOUT verifying it (verification is done by Cognito)."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+    except (binascii.Error, ValueError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def _verify_cognito_access_token(token: str) -> Optional[str]:
+    """Return the caller's Cognito `sub` for a valid access token from OUR pool/client.
+
+    Cognito `GetUser` verifies the token's signature, expiry and revocation
+    server-side (no JWT library needed in the zipped Lambda). The issuer and
+    client_id are pinned first so a token minted by some other user pool is
+    rejected even though GetUser would accept it.
+    """
+    claims = _unverified_jwt_claims(token)
+    if not claims:
+        return None
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
+    pool_id = os.environ.get("USER_POOL_ID", "")
+    client_id = os.environ.get("USER_POOL_CLIENT_ID", "")
+    if not pool_id or not client_id:
+        return None
+    if (
+        claims.get("iss") != f"https://cognito-idp.{region}.amazonaws.com/{pool_id}"
+        or claims.get("token_use") != "access"
+        or claims.get("client_id") != client_id
+    ):
+        return None
+    try:
+        resp = _get_cognito_client().get_user(AccessToken=token)
+    except ClientError:
+        return None
+    attrs = {a.get("Name"): a.get("Value") for a in resp.get("UserAttributes", [])}
+    sub = attrs.get("sub")
+    if not sub or sub != claims.get("sub"):
+        return None
+    return sub
 
 
 def _get_mgmt_client(event: Mapping[str, Any]):
@@ -196,6 +259,17 @@ def _handle_connect(event: Mapping[str, Any], connection_id: str) -> Dict[str, A
     role = (params.get("role") or "").strip()
     user_id = (params.get("user_id") or "").strip()
 
+    if not _is_dev_auth_enabled():
+        # Cognito mode: identity comes only from a verified access token
+        # (`?token=<Cognito access token>`); a self-asserted user_id must match it.
+        token = (params.get("token") or "").strip()
+        verified_sub = _verify_cognito_access_token(token) if token else None
+        if not verified_sub:
+            return _error(401, "unauthorized")
+        if user_id and user_id != verified_sub:
+            return _error(403, "user_id_mismatch")
+        user_id = verified_sub
+
     if role not in VALID_ROLES or not user_id:
         return _error(403, "role_and_user_id_required")
 
@@ -239,7 +313,11 @@ def _handle_pair(
     code = str(body.get("code") or "").strip().upper()
     if not code:
         return _error(400, "code_required")
-    kiosk_id = str(body.get("kiosk_id") or conn.get("user_id") or "").strip()
+    # A kiosk can only pair as itself: its kiosk_id is its connection identity.
+    kiosk_id = str(conn.get("user_id") or "").strip()
+    claimed_kiosk_id = str(body.get("kiosk_id") or "").strip()
+    if not kiosk_id or (claimed_kiosk_id and claimed_kiosk_id != kiosk_id):
+        return _error(403, "wrong_identity")
 
     code_item = (
         _get_table().get_item(Key={"pk": f"CODE#{code}", "sk": "SESSION"}).get("Item")

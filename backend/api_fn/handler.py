@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from api_fn.auth import extract_caller_id
@@ -42,7 +43,14 @@ def _get_ddb_client():
 def _get_s3_client():
     global _S3_CLIENT
     if _S3_CLIENT is None:
-        _S3_CLIENT = boto3.client("s3")
+        # Presigned URLs must use the regional virtual-hosted endpoint
+        # (<bucket>.s3.<region>.amazonaws.com). The default global endpoint
+        # 307-redirects for new non-us-east-1 buckets, which breaks the SigV4
+        # signature (SignatureDoesNotMatch on PUT).
+        _S3_CLIENT = boto3.client(
+            "s3",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
     return _S3_CLIENT
 
 
@@ -482,13 +490,17 @@ def _increment_failed_attempts(session_id: str) -> None:
             raise
 
 
-def _handle_pickup_session(body: Mapping[str, Any], _caller_id: str) -> Dict[str, Any]:
+def _handle_pickup_session(body: Mapping[str, Any], caller_id: str) -> Dict[str, Any]:
     raw_code = body.get("code")
-    kiosk_id = body.get("kiosk_id")
+    kiosk_id = body.get("kiosk_id") or caller_id
     if not isinstance(raw_code, str) or not raw_code.strip():
         return _error_response(400, "invalid_code", "Release code is required")
     if not _is_safe_segment(kiosk_id):
         return _error_response(400, "invalid_kiosk_id", "Valid kiosk_id is required")
+    # A kiosk can only pick up as itself (kiosk_id = authenticated caller, the
+    # same identity it paired with over the WebSocket).
+    if kiosk_id != caller_id:
+        return _error_response(403, "wrong_identity", "kiosk_id must be the authenticated caller")
 
     code = raw_code.strip().upper()
     table = _get_table()

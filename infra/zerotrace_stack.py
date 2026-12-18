@@ -171,6 +171,9 @@ class ZeroTraceStack(cdk.Stack):
             environment={
                 "TABLE_NAME": table.table_name,
                 "ALLOW_DEV_AUTH": allow_dev_auth,
+                # $connect verifies Cognito access tokens against this pool/client.
+                "USER_POOL_ID": auth.user_pool.user_pool_id,
+                "USER_POOL_CLIENT_ID": auth.user_pool_client.user_pool_client_id,
             },
         )
 

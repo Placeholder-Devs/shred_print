@@ -14,7 +14,7 @@
     ]
   },
   "context": {
-    "allow_dev_auth": "true",
+    "allow_dev_auth": "false",
     "printTtlSec": "60",
     "enableCloudVault": "false"
   }

@@ -495,3 +495,24 @@ def test_pickup_bound_to_paired_kiosk(aws_env):
     assert json.loads(intruder["body"])["error"] == "wrong_identity"
 
     assert _pickup(created["code"], kiosk_id="kiosk-01")["statusCode"] == 200
+
+
+def test_pickup_kiosk_id_must_be_authenticated_caller(aws_env):
+    created = _create_ready_session({"ttl_seconds": 300})
+    code = created["code"]
+    assert _approve(created["session_id"])["statusCode"] == 200
+
+    # Caller "kiosk-evil" claims to be "kiosk-01".
+    spoofed = api_handler.lambda_handler(
+        _http_event("POST", "/v1/sessions/pickup", {"code": code, "kiosk_id": "kiosk-01"}, dev_user="kiosk-evil"),
+        None,
+    )
+    assert spoofed["statusCode"] == 403
+    assert json.loads(spoofed["body"])["error"] == "wrong_identity"
+
+    # Omitting kiosk_id defaults to the caller's own identity.
+    own = api_handler.lambda_handler(
+        _http_event("POST", "/v1/sessions/pickup", {"code": code}, dev_user="kiosk-01"),
+        None,
+    )
+    assert own["statusCode"] == 200

@@ -123,7 +123,7 @@ Owner denies the print pass.
 
 #### `POST /v1/sessions/pickup`
 Kiosk submits the short release `code` to obtain a one-time presigned GET URL for the ephemeral ciphertext.
-- **Request:** `{ "code": "ZT9K2M4P", "kiosk_id": "kiosk-01" }`
+- **Request:** `{ "code": "ZT9K2M4P", "kiosk_id": "kiosk-01" }` — `kiosk_id` is optional and defaults to the caller; if sent it MUST equal the authenticated caller (`sub`), else `403 wrong_identity`.
 - **Response (`200 OK`):** `{ "session_id": "...", "ephemeral_key": "ephemeral/sess-123/job-456.zt", "ephemeral_get_url": "https://...", "expires_in": 60 }`
 - **Error Semantics (Strict):**
   - `403 Forbidden`: Policy deny (`owner_approved != true`, wrong identity — including a `kiosk_id` other than the kiosk paired over the WebSocket — or attempt lockout reached `failed_attempts >= max_attempts`).
@@ -143,10 +143,12 @@ Route selection expression: `$request.body.action`. A connection's **role and se
 **Flow:** kiosk `pair` (code) → kiosk `kiosk-pubkey` → owner sees printer tier, taps Approve (HTTP approve) → owner `key-relay` (KWRAP-v1 blob) → kiosk `POST /v1/sessions/pickup` → download, unwrap, decrypt, print → kiosk `wipe-attestation`.
 
 - **`$connect`:**
-  - Owner: `?session_id=<id>&role=owner&user_id=<sub>` — `user_id` must equal the session owner, else `403` (self-asserted until a Cognito `$connect` authorizer is added).
-  - Kiosk: `?role=kiosk&user_id=<kiosk_id>` — joins a session only via `pair`.
+  - **Cognito mode (default, `allow_dev_auth=false`):** every connection MUST pass `&token=<Cognito ACCESS token>` (not the ID token). `WsRouterFn` pins the issuer (this stack's user pool) and `client_id`, verifies the token with Cognito `GetUser`, and the identity is the token's `sub`. Missing/invalid token → `401`; an optional `user_id` that differs from `sub` → `403`.
+  - Owner: `?session_id=<id>&role=owner&token=<access token>` — identity must equal the session owner, else `403`.
+  - Kiosk: `?role=kiosk&token=<access token>` — kiosks are Cognito users; `kiosk_id` = the kiosk's `sub`. Joins a session only via `pair`.
+  - Dev mode only (`allow_dev_auth=true`): `token` is not required and `&user_id=<id>` is self-asserted.
 - **`$disconnect`:** removes connection items; a disconnected paired kiosk frees the session for re-pairing.
-- **`pair`** (kiosk only): `{ "action": "pair", "code": "ZT9K2M4P", "kiosk_id": "kiosk-01" }` → pushes `{ "event": "session.paired", "session_id": "...", "kiosk_id": "..." }` to owner and kiosk. First kiosk wins (`409 already_paired`); `404` unknown code; `410` expired/denied/consumed.
+- **`pair`** (kiosk only, pairs as itself — a `kiosk_id` other than the connection's identity → `403 wrong_identity`): `{ "action": "pair", "code": "ZT9K2M4P", "kiosk_id": "kiosk-01" }` → pushes `{ "event": "session.paired", "session_id": "...", "kiosk_id": "..." }` to owner and kiosk. First kiosk wins (`409 already_paired`); `404` unknown code; `410` expired/denied/consumed.
 - **`kiosk-pubkey`** (paired kiosk only): `{ "action": "kiosk-pubkey", "pk_kiosk_b64": "<32B base64>", "printer_class": "Direct RAM-Only IPP" | "Driver-Spooler Mode" | "Commercial Copier / MFP" | "Unknown", "printer_name": "HP M404" }` → owner receives `{ "event": "kiosk.pubkey", ... }` for the **Approve 1 Print** modal.
 - **`approve`** (owner only): `{ "action": "approve" }` → kiosk receives `{ "event": "session.approved", "session_id": "..." }`.
 - **`key-relay`** (owner only, session must be `APPROVED`/`CONSUMED`): `{ "action": "key-relay", "wrapped_key_b64": "<KWRAP-v1 93B blob>" }` → only the paired kiosk receives `{ "event": "key.relayed", "session_id": "...", "wrapped_key_b64": "..." }`. Non-KWRAP-v1 payloads → `400`; before approval → `409`.
@@ -213,7 +215,7 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
 
 | Flag | Default | Effect |
 |---|---|---|
-| `allow_dev_auth` | `true` | `false` attaches the Cognito JWT authorizer and ignores `X-ZeroTrace-Dev-Auth`. |
+| `allow_dev_auth` | `false` (in `cdk.json`) | `false` attaches the Cognito JWT authorizer to HTTP routes, requires a verified Cognito access token on WebSocket `$connect`, and ignores `X-ZeroTrace-Dev-Auth`. Pass `-c allow_dev_auth=true` only for local/dev stacks. |
 | `printTtlSec` | `60` | Default print-session TTL (`DEFAULT_PRINT_TTL_SEC`). |
 | `enableCloudVault` | `false` | `true` routes `POST /v1/presign/vault` (`[OPTIONAL]` cloud backup). |
 

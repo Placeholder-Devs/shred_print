@@ -30,6 +30,9 @@ def ws_env(monkeypatch):
         region = "ap-south-1"
         monkeypatch.setenv("AWS_DEFAULT_REGION", region)
         monkeypatch.setenv("TABLE_NAME", TABLE)
+        # Routing tests run in dev mode (self-asserted user_id); Cognito-mode
+        # identity is covered by the test_cognito_* tests below.
+        monkeypatch.setenv("ALLOW_DEV_AUTH", "true")
         ws_handler._DDB_RESOURCE = None
 
         ddb = boto3.client("dynamodb", region_name=region)
@@ -336,3 +339,103 @@ def test_stale_connection_cleaned_up_on_gone_exception(ws_env):
     assert res["statusCode"] == 200
     assert json.loads(res["body"])["pushed"] == 0
     assert ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#conn-stale"}, "sk": {"S": "META"}}).get("Item") is None
+
+
+def test_kiosk_cannot_pair_as_another_kiosk(ws_env):
+    ddb, _ = ws_env
+    _seed_session(ddb)
+    _connect_kiosk("conn-kiosk", "kiosk-01")
+    res = _pair("conn-kiosk", kiosk_id="kiosk-99")
+    assert res["statusCode"] == 403
+    assert json.loads(res["body"])["error"] == "wrong_identity"
+    assert _pair("conn-kiosk", kiosk_id="kiosk-01")["statusCode"] == 200
+
+
+# --- Cognito mode (ALLOW_DEV_AUTH != "true") -------------------------------------
+
+POOL_ID = "ap-south-1_TestPool"
+CLIENT_ID = "test-client-id"
+
+
+def _fake_jwt(claims):
+    def seg(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+    return f"{seg({'alg': 'RS256', 'kid': 'k'})}.{seg(claims)}.sig"
+
+
+def _access_token(sub, iss_pool=POOL_ID, client_id=CLIENT_ID, token_use="access"):
+    return _fake_jwt(
+        {
+            "sub": sub,
+            "iss": f"https://cognito-idp.ap-south-1.amazonaws.com/{iss_pool}",
+            "client_id": client_id,
+            "token_use": token_use,
+        }
+    )
+
+
+@pytest.fixture
+def cognito_env(ws_env, monkeypatch):
+    """Cognito mode with GetUser mocked: tokens listed in `valid` are accepted."""
+    monkeypatch.setenv("ALLOW_DEV_AUTH", "false")
+    monkeypatch.setenv("USER_POOL_ID", POOL_ID)
+    monkeypatch.setenv("USER_POOL_CLIENT_ID", CLIENT_ID)
+    valid = {}
+
+    def get_user(AccessToken):
+        if AccessToken not in valid:
+            raise ClientError({"Error": {"Code": "NotAuthorizedException"}}, "GetUser")
+        return {"UserAttributes": [{"Name": "sub", "Value": valid[AccessToken]}]}
+
+    cognito = MagicMock()
+    cognito.get_user.side_effect = get_user
+    monkeypatch.setattr(ws_handler, "_get_cognito_client", lambda: cognito)
+    yield ws_env, valid
+
+
+def test_cognito_connect_requires_valid_token(cognito_env):
+    (ddb, _), valid = cognito_env
+    _seed_session(ddb, owner="owner-sub")
+    good = _access_token("owner-sub")
+    valid[good] = "owner-sub"
+
+    # Self-asserted user_id alone is no longer enough.
+    assert _connect_owner("c0", user_id="owner-sub")["statusCode"] == 401
+    # Token not accepted by Cognito (forged / expired / revoked).
+    forged = _access_token("owner-sub") + "x"
+    assert _call("$connect", "c1", qp={"session_id": "sess-1", "role": "owner", "token": forged})["statusCode"] == 401
+    # Token from another user pool, another app client, or an ID token.
+    for bad in (
+        _access_token("owner-sub", iss_pool="ap-south-1_Other"),
+        _access_token("owner-sub", client_id="other-client"),
+        _access_token("owner-sub", token_use="id"),
+    ):
+        valid[bad] = "owner-sub"
+        assert _call("$connect", "c2", qp={"session_id": "sess-1", "role": "owner", "token": bad})["statusCode"] == 401
+    # Valid token but a different user_id claimed.
+    qp = {"session_id": "sess-1", "role": "owner", "token": good, "user_id": "someone-else"}
+    assert _call("$connect", "c3", qp=qp)["statusCode"] == 403
+
+    # Valid token: identity = token sub.
+    assert _call("$connect", "c4", qp={"session_id": "sess-1", "role": "owner", "token": good})["statusCode"] == 200
+    item = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "CONN#c4"}, "sk": {"S": "META"}})["Item"]
+    assert item["user_id"]["S"] == "owner-sub"
+
+
+def test_cognito_non_owner_token_rejected_and_kiosk_pairs_as_itself(cognito_env):
+    (ddb, _), valid = cognito_env
+    _seed_session(ddb, owner="owner-sub")
+    intruder = _access_token("intruder-sub")
+    valid[intruder] = "intruder-sub"
+    qp = {"session_id": "sess-1", "role": "owner", "token": intruder}
+    assert _call("$connect", "c1", qp=qp)["statusCode"] == 403
+
+    kiosk_tok = _access_token("kiosk-sub")
+    valid[kiosk_tok] = "kiosk-sub"
+    assert _call("$connect", "ck", qp={"role": "kiosk", "token": kiosk_tok})["statusCode"] == 200
+    assert _pair("ck", kiosk_id="some-other-kiosk")["statusCode"] == 403
+    res = _call("pair", "ck", {"action": "pair", "code": CODE})
+    assert res["statusCode"] == 200
+    meta = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "META"}})["Item"]
+    assert meta["paired_kiosk_id"]["S"] == "kiosk-sub"
