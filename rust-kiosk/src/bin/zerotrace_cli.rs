@@ -7,7 +7,14 @@ use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use zerotrace_core::{decrypt_envelope, verify_wiped, KioskKeypair, AES_256_KEY_LEN};
+use zerotrace_core::cognito::{load_credentials, sign_in_password};
+use zerotrace_core::ipp::probe_printer;
+use zerotrace_core::kiosk_flow::{build_http_client, run_kiosk_session, KioskSessionOptions};
+use zerotrace_core::{
+    decrypt_envelope, verify_wiped, KioskConfig, KioskKeypair, AES_256_KEY_LEN,
+    DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_COGNITO_CLIENT_ID, DEFAULT_COGNITO_ENDPOINT,
+    DEFAULT_HTTP_BASE_URL, DEFAULT_WS_URL,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "zerotrace-cli", version, about = "ZeroTrace kiosk crypto & wipe verification CLI")]
@@ -49,6 +56,79 @@ enum Commands {
         /// Optional expected SHA-256 hex digest of decrypted plaintext.
         #[arg(long)]
         expect_sha256: Option<String>,
+    },
+
+    /// Authenticate the kiosk against Cognito (`USER_PASSWORD_AUTH`) and print `KIOSK_SUB` only.
+    Login {
+        /// Optional path to credentials file (otherwise uses env vars, `.env`, or `AWS_LOGINS.txt`).
+        #[arg(long)]
+        credentials_file: Option<PathBuf>,
+
+        /// Override Cognito HTTPS endpoint.
+        #[arg(long, default_value = DEFAULT_COGNITO_ENDPOINT)]
+        cognito_endpoint: String,
+
+        /// Override Cognito App Client ID.
+        #[arg(long, default_value = DEFAULT_COGNITO_CLIENT_ID)]
+        cognito_client_id: String,
+    },
+
+    /// Probe an IPP port 631 printer (`Get-Printer-Attributes`) and classify its security tier.
+    ProbePrinter {
+        /// Printer URI (e.g. `ipp://192.168.1.50/ipp/print`).
+        #[arg(long)]
+        printer: String,
+
+        /// Allow loopback IPP mock servers for local testing (virtual/PDF/file sinks remain blocked).
+        #[arg(long)]
+        allow_local_mock_ipp: bool,
+    },
+
+    /// Run a full end-to-end single-use Shred Print kiosk session.
+    Kiosk {
+        /// Release pickup code (e.g. `ZT9K2M4P`). Prompts interactively if omitted.
+        #[arg(long)]
+        code: Option<String>,
+
+        /// Target IPP printer URI (e.g. `ipp://192.168.1.50/ipp/print`).
+        #[arg(long)]
+        printer: String,
+
+        /// Optional path to credentials file (otherwise uses env vars, `.env`, or `AWS_LOGINS.txt`).
+        #[arg(long)]
+        credentials_file: Option<PathBuf>,
+
+        /// Approval wait timeout in seconds.
+        #[arg(long, default_value_t = DEFAULT_APPROVAL_TIMEOUT_SECS)]
+        timeout_secs: u64,
+
+        /// Allow loopback IPP mock servers for local testing (virtual/PDF/file sinks remain blocked).
+        #[arg(long)]
+        allow_local_mock_ipp: bool,
+
+        /// Fall back to `PrinterClass::Unknown` if the allowlisted printer is unreachable during probe.
+        #[arg(long)]
+        allow_unknown_printer: bool,
+
+        /// Disable ANSI colors in the RAM status and wipe panels.
+        #[arg(long)]
+        no_color: bool,
+
+        /// Override HTTP API base URL.
+        #[arg(long, default_value = DEFAULT_HTTP_BASE_URL)]
+        http_base_url: String,
+
+        /// Override WebSocket API URL.
+        #[arg(long, default_value = DEFAULT_WS_URL)]
+        ws_url: String,
+
+        /// Override Cognito HTTPS endpoint.
+        #[arg(long, default_value = DEFAULT_COGNITO_ENDPOINT)]
+        cognito_endpoint: String,
+
+        /// Override Cognito App Client ID.
+        #[arg(long, default_value = DEFAULT_COGNITO_CLIENT_ID)]
+        cognito_client_id: String,
     },
 }
 
@@ -195,6 +275,114 @@ fn run_decrypt_verify(
     Ok(())
 }
 
+async fn run_login(
+    credentials_file: Option<PathBuf>,
+    cognito_endpoint: String,
+    cognito_client_id: String,
+) -> Result<(), String> {
+    let creds = load_credentials(credentials_file.as_deref()).map_err(|e| e.to_string())?;
+    let http = build_http_client().map_err(|e| e.to_string())?;
+    let tokens = sign_in_password(&http, &cognito_endpoint, &cognito_client_id, &creds)
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(creds);
+    println!("KIOSK_SUB={}", tokens.sub);
+    println!("TOKEN_EXPIRES_AT={}", tokens.expires_at_epoch);
+    Ok(())
+}
+
+async fn run_probe_printer(printer: String, allow_local_mock_ipp: bool) -> Result<(), String> {
+    let http = build_http_client().map_err(|e| e.to_string())?;
+    let info = probe_printer(&http, &printer, allow_local_mock_ipp)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("PRINTER_NAME={}", info.name);
+    println!("PRINTER_CLASS={}", info.class.as_wire_str());
+    println!("PRINTER_URI={}", info.uri);
+    if let Some(model) = info.make_and_model {
+        println!("PRINTER_MODEL={model}");
+    }
+    println!("SUPPORTED_FORMATS={}", info.supported_formats.join(","));
+    Ok(())
+}
+
+fn prompt_for_code() -> Result<String, String> {
+    print!("Enter pickup code (e.g. ZT9K2M4P): ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read pickup code from stdin: {e}"))?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("pickup code must not be empty".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_kiosk_cmd(
+    code: Option<String>,
+    printer: String,
+    credentials_file: Option<PathBuf>,
+    timeout_secs: u64,
+    allow_local_mock_ipp: bool,
+    allow_unknown_printer: bool,
+    no_color: bool,
+    http_base_url: String,
+    ws_url: String,
+    cognito_endpoint: String,
+    cognito_client_id: String,
+) -> Result<(), String> {
+    let resolved_code = match code {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => prompt_for_code()?,
+    };
+    let config = KioskConfig {
+        http_base_url,
+        ws_url,
+        cognito_endpoint,
+        cognito_client_id,
+        printer_uri: printer.clone(),
+        approval_timeout_secs: timeout_secs,
+        allow_local_mock_ipp,
+        allow_unknown_printer,
+        ..KioskConfig::default()
+    };
+    let opts = KioskSessionOptions {
+        code: resolved_code,
+        printer_uri: printer,
+        credentials_file,
+        allow_local_mock_ipp,
+        allow_unknown_printer,
+        use_color: !no_color,
+        approval_timeout_secs: timeout_secs,
+    };
+
+    let outcome = run_kiosk_session(&config, &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "PRINT_COMPLETE session_id={} copies={} bytes_sent={} verified_zero={} attestation_sent={}",
+        outcome.session_id,
+        outcome.print_result.copies,
+        outcome.print_result.bytes_sent,
+        outcome.telemetry.verified_zero,
+        outcome.attestation_sent
+    );
+    Ok(())
+}
+
+fn run_async<F>(fut: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+    rt.block_on(fut)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -208,6 +396,44 @@ fn main() -> ExitCode {
             session_id,
             expect_sha256,
         } => run_gate(input, session_id, expect_sha256),
+        Commands::Login {
+            credentials_file,
+            cognito_endpoint,
+            cognito_client_id,
+        } => run_async(run_login(
+            credentials_file,
+            cognito_endpoint,
+            cognito_client_id,
+        )),
+        Commands::ProbePrinter {
+            printer,
+            allow_local_mock_ipp,
+        } => run_async(run_probe_printer(printer, allow_local_mock_ipp)),
+        Commands::Kiosk {
+            code,
+            printer,
+            credentials_file,
+            timeout_secs,
+            allow_local_mock_ipp,
+            allow_unknown_printer,
+            no_color,
+            http_base_url,
+            ws_url,
+            cognito_endpoint,
+            cognito_client_id,
+        } => run_async(run_kiosk_cmd(
+            code,
+            printer,
+            credentials_file,
+            timeout_secs,
+            allow_local_mock_ipp,
+            allow_unknown_printer,
+            no_color,
+            http_base_url,
+            ws_url,
+            cognito_endpoint,
+            cognito_client_id,
+        )),
     };
 
     match res {
