@@ -255,13 +255,13 @@ function loadMap() {
         attributionControl: { compact: true },
       });
       map.addControl(new ml.NavigationControl({ showCompass: false }), "top-right");
-      const marker = new ml.Marker({ draggable: true, color: "#0e5a4b" }).setLngLat([start.lng, start.lat]).addTo(map);
+      const marker = new ml.Marker({ draggable: true, color: "#C8106E" }).setLngLat([start.lng, start.lat]).addTo(map);
       mapState = { map: map, marker: marker };
 
       map.on("load", () => {
         map.addSource("radius", { type: "geojson", data: circleData(start.lat, start.lng) });
-        map.addLayer({ id: "radius-fill", type: "fill", source: "radius", paint: { "fill-color": "#0e5a4b", "fill-opacity": 0.12 } });
-        map.addLayer({ id: "radius-line", type: "line", source: "radius", paint: { "line-color": "#0e5a4b", "line-width": 2 } });
+        map.addLayer({ id: "radius-fill", type: "fill", source: "radius", paint: { "fill-color": "#C8106E", "fill-opacity": 0.12 } });
+        map.addLayer({ id: "radius-line", type: "line", source: "radius", paint: { "line-color": "#C8106E", "line-width": 2 } });
       });
       map.on("error", (ev) => {
         // A tile that fails is not fatal, but a 403 on every tile means the key is refused.

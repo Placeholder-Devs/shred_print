@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Shred Print">
+  <!-- Same mark as the Android app (ic_shred_logo.xml) and the kiosk: shredder head, magenta slot, five strips. -->
+  <rect x="0" y="0" width="100" height="48" rx="8.33" fill="#141619"/>
+  <rect x="0" y="25.26" width="100" height="9" fill="#C8106E"/>
+  <path fill="#141619" d="M0 56h14v44H0zM21.5 56h14v44h-14zM43 56h14v44H43zM64.5 56h14v44h-14zM86 56h14v44H86z"/>
+</svg>
