@@ -145,8 +145,14 @@ The receipt-signing public key, for verifying `signature_b64`. Any signed-in cal
 - **Response (`200 OK`):** `{ "kms_key_id": "arn:aws:kms:ap-south-1:…", "signing_algorithm": "ECDSA_SHA_256", "public_key_spki_b64": "<base64 DER SubjectPublicKeyInfo, P-256>" }`
 - **Errors:** `503 receipts_unavailable` if the stack has no signing key configured.
 
-#### `POST /v1/sessions/{session_id}/location`
-**Owner-only** location check for the **Approve 1 Print** modal (§4c). Information only: it never blocks Approve or Deny.
+#### `GET /v1/sessions/{session_id}/geofence`
+**Owner-only.** Returns the public circle of the shop **paired** to this session, so the phone checks the distance **on the device** (§4c). The phone's GPS is never sent to AWS. Information only: it never blocks Approve or Deny.
+- **Response (`200 OK`):** `{ "status": "FOUND", "kiosk_id": "<sub>", "lat": 12.9756, "lng": 77.6050, "radius_m": 200, "location_source": "SELF_REPORTED" }`, or `{ "status": "UNVERIFIED" }` when no kiosk is paired yet, the kiosk isn't registered, or Location Service is unavailable.
+- **Errors:** `400 invalid_session_id`; `403 forbidden` (not the owner); `404 not_found`; `410 session_gone`. Clients show any error as **Location Unverified**.
+- The Android app (since `android-v1.0.0-p0`) uses this route. There is no per-kiosk lookup route: the handler has one, but it isn't exposed through API Gateway.
+
+#### `POST /v1/sessions/{session_id}/location` (legacy)
+**Deprecated:** kept for older app builds; new clients use `GET .../geofence` above. **Owner-only** location check for the **Approve 1 Print** modal (§4c). Information only: it never blocks Approve or Deny.
 - **Request:** `{ "lat": 12.9756, "lng": 77.6050 }` (the phone's GPS fix; numbers, `lat` −90..90, `lng` −180..180).
 - **Response (`200 OK`):** `{ "status": "VERIFIED" | "TOO_FAR" | "UNVERIFIED", "distance_m": 140 }`. `VERIFIED` = within the paired kiosk's radius (200 m); `TOO_FAR` = outside it; `UNVERIFIED` (no `distance_m`) = no kiosk paired yet, kiosk not registered, or Location Service unavailable.
 - **Errors:** `400 invalid_location` / `invalid_session_id`; `403 forbidden` (not the owner); `404 not_found`; `410 session_gone` (expired, denied or consumed). Clients show any error as **Location Unverified**.
@@ -181,7 +187,8 @@ Route selection expression: `$request.body.action`. A connection's **role and se
   - Dev mode only (`allow_dev_auth=true`): `token` is not required and `&user_id=<id>` is self-asserted.
 - **`$disconnect`:** removes connection items; a disconnected paired kiosk frees the session for re-pairing.
 - **`pair`** (kiosk only, pairs as itself — a `kiosk_id` other than the connection's identity → `403 wrong_identity`): `{ "action": "pair", "code": "ZT9K2M4P", "kiosk_id": "kiosk-01" }` → pushes `{ "event": "session.paired", "session_id": "...", "kiosk_id": "..." }` to owner and kiosk. First kiosk wins (`409 already_paired`); `404` unknown code; `410` expired/denied/consumed.
-- **`kiosk-pubkey`** (paired kiosk only): `{ "action": "kiosk-pubkey", "pk_kiosk_b64": "<32B base64>", "printer_class": "Direct RAM-Only IPP" | "Driver-Spooler Mode" | "Commercial Copier / MFP" | "Unknown", "printer_name": "HP M404" }` → owner receives `{ "event": "kiosk.pubkey", ... }` for the **Approve 1 Print** modal.
+- **`kiosk-pubkey`** (paired kiosk only): `{ "action": "kiosk-pubkey", "pk_kiosk_b64": "<32B base64>", "printer_class": "Direct RAM-Only IPP" | "Driver-Spooler Mode" | "Commercial Copier / MFP" | "Unknown", "printer_name": "HP M404", "printer_tls_mode": "ipps_pinned" | "ipps_unpinned" | "ipp_plaintext" }` → owner receives `{ "event": "kiosk.pubkey", ... }` for the **Approve 1 Print** modal. `printer_tls_mode` is optional (the kiosk-to-printer link: encrypted with a pinned certificate, encrypted but unpinned, or plaintext); any other value → `400 invalid_printer_tls_mode`; it's forwarded to the owner only when present.
+  - **Key check (SAS-v1):** the kiosk's Waiting screen and the phone's Approve dialog both show a 6-character code derived from `session_id` and `pk_kiosk`, so the owner can confirm the backend didn't swap the kiosk key. Computed on each device; the backend is not involved. Exact derivation and test vector: `docs/sas_test_vector.json`.
 - **`approve`** (owner only): `{ "action": "approve" }` → kiosk receives `{ "event": "session.approved", "session_id": "..." }`.
 - **`key-relay`** (owner only, session must be `APPROVED`/`CONSUMED`): `{ "action": "key-relay", "wrapped_key_b64": "<KWRAP-v1 93B blob>" }` → only the paired kiosk receives `{ "event": "key.relayed", "session_id": "...", "wrapped_key_b64": "..." }`. Non-KWRAP-v1 payloads → `400`; before approval → `409`.
 - **`wipe-attestation`** (paired kiosk only): `{ "action": "wipe-attestation", "wiped_bytes": 1024, "verified_zero": true, "key_pinned": true, "buffer_pinned": false, "sha256_hex": "..." }` → session `WIPED` with an `edge_attested` map; owner receives `{ "event": "wipe.attested", ... }`. `sha256_hex` is relayed to the owner but **not stored** (AWS cannot later confirm which document was printed). Denied/pending sessions → `409`.
@@ -210,7 +217,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 
 - Each kiosk is registered as a **circular geofence** in the stack's geofence collection (`GeofenceCollectionName` output): ID = the kiosk's Cognito `sub`, centre = the print shop, radius 200 m. Normally the shop registers itself on the portal (`POST /v1/kiosks/me`, §3); `scripts/register_kiosk_location.py` remains as an owner-only fallback.
 - **Portal map:** Amazon Location Maps (MapLibre GL JS 6, copied into `web-portal/vendor/`, no CDN). Its API key (`PortalMapKey`) allows only `geo-maps:GetTile` and only from the hosted portal and `http://localhost:8080`; the key value is read at deploy time into the hosted `config.js` and never appears in the CloudFormation template.
-- `POST /v1/sessions/{id}/location` reads the geofence of the kiosk **paired** to the session (`paired_kiosk_id`) and compares the phone's position with it (great-circle distance). `ApiFn` may only `geo:GetGeofence` and `geo:PutGeofence`, on this collection only.
+- `GET /v1/sessions/{id}/geofence` returns the geofence of the kiosk **paired** to the session (`paired_kiosk_id`); the phone compares its own position with it on the device (great-circle distance), so its GPS never leaves the phone. The legacy `POST /v1/sessions/{id}/location` does the same comparison server-side for older app builds. `ApiFn` may only `geo:GetGeofence` and `geo:PutGeofence`, on this collection only.
 - No kiosk paired yet → `UNVERIFIED`, so the phone should check after `session.paired` / `kiosk.pubkey`.
 
 ### 4d. Monitoring

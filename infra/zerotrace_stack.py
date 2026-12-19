@@ -382,6 +382,9 @@ class ZeroTraceStack(cdk.Stack):
             (apigwv2.HttpMethod.GET, "/v1/sessions/{session_id}/receipt"),
             (apigwv2.HttpMethod.GET, "/v1/receipts/public-key"),
             (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/location"),
+            # Phone fetches the paired shop's public circle and checks distance on-device
+            # (its GPS never leaves the phone). Owner-only; checked in ApiFn.
+            (apigwv2.HttpMethod.GET, "/v1/sessions/{session_id}/geofence"),
             (apigwv2.HttpMethod.GET, "/v1/kiosks/me"),
             (apigwv2.HttpMethod.POST, "/v1/kiosks/me"),
         ]
