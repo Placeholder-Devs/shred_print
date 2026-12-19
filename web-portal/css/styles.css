@@ -921,3 +921,133 @@ ol.checklist li::before {
 .hash {
   word-break: break-all;
 }
+
+/* ---------------------------------------------------------------- walkthrough (home) */
+/* Real screenshots from the kiosk and the phone app, faded into the page background. */
+
+.walk {
+  margin: 8px 0 48px;
+}
+.walk__intro {
+  max-width: 62ch;
+  margin: 0 0 8px;
+}
+.walk__step {
+  display: grid;
+  grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
+  gap: 32px 56px;
+  align-items: center;
+  padding: 56px 0;
+  border-bottom: 1px solid var(--line);
+}
+.walk__step:last-child {
+  border-bottom: 0;
+}
+.walk__step--flip {
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr);
+}
+.walk__step--flip .walk__text {
+  order: 2;
+}
+.walk__num {
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--mag);
+  margin: 0 0 8px;
+}
+.walk__text h3 {
+  font-size: 1.45rem;
+  line-height: 1.25;
+  margin: 0 0 12px;
+}
+.walk__text p {
+  margin: 0 0 12px;
+}
+.walk__point {
+  border-left: 3px solid var(--ink);
+  padding: 2px 0 2px 12px;
+  font-weight: 600;
+}
+
+.walk__shots {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  min-width: 0;
+}
+.shot {
+  display: block;
+  height: auto;
+  max-width: 100%;
+}
+/* The kiosk's background is the same paper colour as the page: fade its edges so it melts in. */
+.shot--kiosk {
+  width: 100%;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 5%, #000 95%, transparent 100%),
+    linear-gradient(to bottom, transparent 0, #000 4%, #000 86%, transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image: linear-gradient(to right, transparent 0, #000 5%, #000 95%, transparent 100%),
+    linear-gradient(to bottom, transparent 0, #000 4%, #000 86%, transparent 100%);
+  mask-composite: intersect;
+}
+/* Phone screens: a thin frame like the handset, fading out at the bottom. */
+.shot--phone {
+  width: 240px;
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 22px 22px 0 0;
+  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+}
+.walk__shots--phones .shot--phone + .shot--phone {
+  margin-top: 48px;
+}
+/* Kiosk with the phone overlapping its corner. */
+.walk__shots--pair {
+  justify-content: flex-start;
+  padding-right: 120px;
+}
+.walk__shots--pair .shot--phone {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-38%);
+  width: 200px;
+  max-height: 120%;
+  object-fit: cover;
+  object-position: top;
+  background: var(--paper);
+}
+
+@media (max-width: 860px) {
+  .walk__step,
+  .walk__step--flip {
+    grid-template-columns: 1fr;
+    padding: 40px 0;
+  }
+  .walk__step--flip .walk__text {
+    order: 0;
+  }
+  .walk__shots--pair {
+    padding-right: 0;
+    flex-direction: column;
+  }
+  .walk__shots--pair .shot--phone {
+    position: static;
+    transform: none;
+    width: 220px;
+    margin-top: -24px;
+  }
+}
+@media (max-width: 560px) {
+  .shot--phone {
+    width: 180px;
+  }
+  .walk__shots--phones .shot--phone + .shot--phone {
+    margin-top: 32px;
+  }
+}

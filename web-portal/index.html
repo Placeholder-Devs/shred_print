@@ -84,34 +84,102 @@
         </div>
       </section>
 
-      <section aria-labelledby="how-title">
-        <h2 id="how-title" class="section-title">How Shred Print works</h2>
-        <ol class="steps">
-          <li>
-            <span class="chip chip--quiet">On your phone</span>
-            <h3>Your phone encrypts it</h3>
-            <p>The app locks your document with a fresh key before it leaves the phone. Only the scrambled
-              copy is uploaded; the key stays with you.</p>
-          </li>
-          <li>
-            <span class="chip chip--quiet">At the print shop</span>
-            <h3>The kiosk prints from memory</h3>
-            <p>At the shop you give a pickup code and tap “Approve 1 Print”. Your phone sends the key sealed so
-              that only that kiosk can open it. The kiosk decrypts and prints one copy in locked memory, then wipes it to zeros.</p>
-          </li>
-          <li>
-            <span class="chip chip--quiet">In the cloud</span>
-            <h3>AWS shreds the cloud copy</h3>
-            <p>As soon as it is printed, denied or expired, the encrypted copy is deleted and the print
-              permission is revoked. A pickup code never works twice.</p>
-          </li>
-          <li>
-            <span class="chip chip--quiet">Afterwards</span>
-            <h3>You get a signed receipt</h3>
-            <p>A receipt signed by AWS KMS proves the deletion. It keeps what AWS proved apart from what
-              the kiosk reported, so it never claims more than is true.</p>
-          </li>
-        </ol>
+      <section class="walk" aria-labelledby="how-title">
+        <h2 id="how-title" class="section-title">How a print works</h2>
+        <p class="walk__intro muted">Screens from one real test print on 20 December, using a made-up
+          sample certificate. The phone is on the right of each pair, the shop’s kiosk on the left.</p>
+
+        <article class="walk__step">
+          <div class="walk__text">
+            <p class="walk__num">1 · On your phone</p>
+            <h3>Pick the file. It is locked before it leaves.</h3>
+            <p>The app encrypts the document with a new key that never leaves the phone. Only the
+              scrambled copy is uploaded, and you get a pickup code to take to the shop.</p>
+            <p class="walk__point">The cloud stores ciphertext only. It cannot read the file.</p>
+          </div>
+          <div class="walk__shots walk__shots--phones">
+            <img class="shot shot--phone" src="img/walkthrough/phone-file.webp" width="720" height="1136" loading="lazy"
+              alt="Phone app, step File: the chosen file shredprint-sample.png with a Create print code button.">
+            <img class="shot shot--phone" src="img/walkthrough/phone-code.webp" width="720" height="1190" loading="lazy"
+              alt="Phone app, step Code: pickup code ZT PFTNZJ, waiting for the kiosk.">
+          </div>
+        </article>
+
+        <article class="walk__step walk__step--flip">
+          <div class="walk__text">
+            <p class="walk__num">2 · At the shop</p>
+            <h3>The shopkeeper types the code.</h3>
+            <p>The kiosk pairs with your phone and makes a one-time key for this print. Nothing is
+              downloaded yet.</p>
+            <p class="walk__point">A code works for one print and only for a few minutes.</p>
+          </div>
+          <div class="walk__shots">
+            <img class="shot shot--kiosk" src="img/walkthrough/kiosk-code.webp" width="1600" height="878" loading="lazy"
+              alt="Kiosk, step Code: the pickup code ZT PFTNZJ typed into six boxes.">
+          </div>
+        </article>
+
+        <article class="walk__step">
+          <div class="walk__text">
+            <p class="walk__num">3 · You decide</p>
+            <h3>Check the match code, then approve one print.</h3>
+            <p>Both screens show the same short code. If they match, tap Approve: your phone seals the
+              key so only this kiosk can open it. If they don’t match, tap Deny.</p>
+            <p class="walk__point">The phone also says whether you are near the shop.</p>
+          </div>
+          <div class="walk__shots walk__shots--pair">
+            <img class="shot shot--kiosk" src="img/walkthrough/kiosk-waiting.webp" width="1600" height="901" loading="lazy"
+              alt="Kiosk, step Paired: waiting for approval, with the match code BC5-QGY and a countdown.">
+            <img class="shot shot--phone" src="img/walkthrough/phone-approve.webp" width="720" height="1355" loading="lazy"
+              alt="Phone, Approve 1 Print dialog: printer link encrypted (TLS pinned), at the print shop, match code BC5-QGY, Approve and Deny.">
+          </div>
+        </article>
+
+        <article class="walk__step walk__step--flip">
+          <div class="walk__text">
+            <p class="walk__num">4 · Printing</p>
+            <h3>One copy, straight from memory.</h3>
+            <p>The kiosk downloads the encrypted file, opens it in locked memory and sends one page to
+              the printer over an encrypted link. The document is never shown on the shop’s screen.</p>
+            <p class="walk__point">Nothing is written to the shop computer’s disk.</p>
+          </div>
+          <div class="walk__shots walk__shots--pair">
+            <img class="shot shot--kiosk" src="img/walkthrough/kiosk-printing.webp" width="1600" height="878" loading="lazy"
+              alt="Kiosk, step Printing: the document shown only as black blocks, with Key pinned and Buffer pinned.">
+            <img class="shot shot--phone" src="img/walkthrough/phone-printing.webp" width="720" height="838" loading="lazy"
+              alt="Phone, step Printing: your key was sent and wiped from this phone.">
+          </div>
+        </article>
+
+        <article class="walk__step">
+          <div class="walk__text">
+            <p class="walk__num">5 · Wiped</p>
+            <h3>Every byte set back to zero.</h3>
+            <p>Right after printing, the kiosk overwrites the document and key with zeros, reads the
+              memory back to check, and tells your phone. The encrypted cloud copy is deleted too.</p>
+            <p class="walk__point">The kiosk shows what it wiped, not what it printed.</p>
+          </div>
+          <div class="walk__shots walk__shots--pair">
+            <img class="shot shot--kiosk" src="img/walkthrough/kiosk-wiped.webp" width="1600" height="878" loading="lazy"
+              alt="Kiosk, step Wiped: memory read back as 00 bytes and a wipe report.">
+            <img class="shot shot--phone" src="img/walkthrough/phone-wiped.webp" width="720" height="1140" loading="lazy"
+              alt="Phone: Printed once and wiped, with View receipt and Print another buttons.">
+          </div>
+        </article>
+
+        <article class="walk__step walk__step--flip">
+          <div class="walk__text">
+            <p class="walk__num">6 · Afterwards</p>
+            <h3>A receipt you can check.</h3>
+            <p>The receipt is signed by AWS KMS. What AWS can prove, like the cloud copy being deleted,
+              is kept apart from what the kiosk reported about its own memory.</p>
+            <p class="walk__point">Check any receipt on this site under Receipts.</p>
+          </div>
+          <div class="walk__shots walk__shots--phones">
+            <img class="shot shot--phone" src="img/walkthrough/phone-receipt.webp" width="720" height="1468" loading="lazy"
+              alt="Phone receipt: Signature valid, Proven by AWS section, and a separate Reported by the kiosk section.">
+          </div>
+        </article>
       </section>
 
       <div class="two-col">
