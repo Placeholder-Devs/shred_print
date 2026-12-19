@@ -1,22 +1,21 @@
-// "Register your shop" page: sign up / sign in, then save the shop's name, address and
-// location (POST /v1/kiosks/me). The kiosk app signs in with the same account, so its
-// kiosk ID is this account and pickups there are checked against this location.
+// "My shop" section: save the shop's name, address and location (POST /v1/kiosks/me).
+// The kiosk app signs in with the same account, so its kiosk ID is this account and
+// pickups there are checked against this location.
 //
+// Sign-in is shared by the whole portal (js/session.js, top bar); this file only reacts to it.
 // Every value from the server is shown with textContent (never innerHTML).
 // The map is optional: if it cannot load, the coordinate boxes still work.
 const cfg = window.SHRED_PRINT_CONFIG;
-const auth = window.ShredAuth;
-const signup = window.ShredSignup;
+const session = window.ShredSession;
 const form = window.ShredShopForm;
-const FAKE = cfg.USE_FAKE_DATA === true;
+const FAKE = session.FAKE;
 const INDIA = { lat: 20.5937, lng: 78.9629 };
 
 const $ = (id) => document.getElementById(id);
 
-let pending = null; // { username, password } between sign-up and the first sign-in, memory only
-let fakeUser = null;
 let fakeShop = null;
 let savedShop = null;
+let loadedFor = null; // which user's shop is on screen
 let mapState = null; // { map, marker } once the map has loaded
 let mapLoading = null;
 
@@ -47,14 +46,6 @@ function when(seconds) {
   return new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-function signedIn() {
-  return FAKE ? fakeUser !== null : auth.isSignedIn();
-}
-
-function currentUser() {
-  return FAKE ? fakeUser : auth.currentUser();
-}
-
 // ------------------------------------------------------------------ API
 
 async function api(method, path, body) {
@@ -76,9 +67,9 @@ async function api(method, path, body) {
     return { status: 200, body: fakeShop };
   }
 
-  const header = auth.authHeader();
+  const header = session.authHeader();
   if (!header) {
-    showSignIn("Your sign-in has expired. Please sign in again.");
+    session.signOut(); // the portal shows the sign-in prompt
     throw new Error("signed out");
   }
   let resp;
@@ -101,54 +92,30 @@ async function api(method, path, body) {
     /* non-JSON */
   }
   if (resp.status === 401) {
-    auth.signOut();
-    showSignIn("Your sign-in has expired. Please sign in again.");
+    session.signOut(); // token expired or revoked: the portal shows the sign-in prompt
   }
   return { status: resp.status, body: data };
 }
 
 // ------------------------------------------------------------------ screens
 
-function hideAll() {
-  ["signup-section", "confirm-section", "signin-section", "saved-section", "form-section", "user-bar"].forEach((id) =>
-    show(id, false)
-  );
-  setNotice("page-status", null, "");
+function hideShop() {
+  show("saved-section", false);
+  show("form-section", false);
+  setNotice("shop-status", null, "");
 }
 
-function showSignUp() {
-  hideAll();
-  show("signup-section", true);
-  $("su-username").focus();
-}
-
-function showConfirm(destination) {
-  hideAll();
-  show("confirm-section", true);
-  $("confirm-hint").textContent = destination
-    ? "We sent a 6-digit code to " + destination + "."
-    : "We sent a 6-digit code to your email.";
-  setNotice("confirm-error", "error", "");
-  setNotice("confirm-info", "info", "");
-  $("code").value = "";
-  $("code").focus();
-}
-
-function showSignIn(message) {
-  hideAll();
-  show("signin-section", true);
-  $("password").value = "";
-  setNotice("signin-error", "error", message || "");
-  $("username").focus();
-}
-
-async function showSignedIn() {
-  hideAll();
-  show("user-bar", true);
-  $("user-name").textContent = currentUser() || "";
-  setNotice("page-status", "info", "Loading your shop…");
-  const res = await api("GET", "/v1/kiosks/me");
-  setNotice("page-status", null, "");
+async function loadShop() {
+  hideShop();
+  loadedFor = session.currentUser();
+  setNotice("shop-status", "info", "Loading your shop…");
+  let res;
+  try {
+    res = await api("GET", "/v1/kiosks/me");
+  } catch (_e) {
+    return; // signed out meanwhile
+  }
+  setNotice("shop-status", null, "");
   if (res.status === 200 && res.body && res.body.registered === true) {
     savedShop = res.body;
     showSaved();
@@ -156,7 +123,8 @@ async function showSignedIn() {
     savedShop = null;
     showForm(null);
   } else if (res.status !== 401) {
-    setNotice("page-status", "error", "Could not load your shop (" + (res.status || "no connection") + "). Reload the page to try again.");
+    loadedFor = null; // try again next time the section is opened
+    setNotice("shop-status", "error", "Could not load your shop (" + (res.status || "no connection") + "). Open My shop again to retry.");
   }
 }
 
@@ -183,7 +151,7 @@ function showSaved() {
 }
 
 function showForm(shop) {
-  setNotice("page-status", null, "");
+  setNotice("shop-status", null, "");
   show("saved-section", false);
   show("form-section", true);
   show("cancel-btn", Boolean(shop));
@@ -353,100 +321,6 @@ function locate() {
   );
 }
 
-async function onSignUp(ev) {
-  ev.preventDefault();
-  const input = { username: $("su-username").value.trim(), email: $("su-email").value.trim(), password: $("su-password").value };
-  const check = form.validateSignUp(input);
-  if (!check.ok) {
-    setNotice("signup-error", "error", Object.values(check.errors).join(" "));
-    return;
-  }
-  setNotice("signup-error", "error", "");
-  const btn = $("signup-btn");
-  busy(btn, true, "Creating account…");
-  try {
-    let destination = "";
-    if (!FAKE) destination = (await signup.signUp(input.username, input.email, input.password)).destination;
-    pending = { username: input.username, password: input.password };
-    $("su-password").value = "";
-    showConfirm(destination);
-  } catch (e) {
-    setNotice("signup-error", "error", e.message);
-  } finally {
-    busy(btn, false, "Create account");
-  }
-}
-
-async function onConfirm(ev) {
-  ev.preventDefault();
-  const code = $("code").value.trim();
-  if (!form.validCode(code)) {
-    setNotice("confirm-error", "error", "Enter the 6-digit code from the email.");
-    return;
-  }
-  if (!pending) {
-    showSignIn("Sign in to continue.");
-    return;
-  }
-  setNotice("confirm-error", "error", "");
-  const btn = $("confirm-btn");
-  busy(btn, true, "Confirming…");
-  try {
-    if (FAKE) {
-      fakeUser = pending.username;
-    } else {
-      await signup.confirm(pending.username, code);
-      try {
-        await auth.signIn(pending.username, pending.password);
-      } catch (_e) {
-        pending = null;
-        showSignIn("Your account is confirmed. Sign in to continue.");
-        return;
-      }
-    }
-    pending = null; // the password is dropped as soon as we are signed in
-    await showSignedIn();
-  } catch (e) {
-    setNotice("confirm-error", "error", e.message);
-  } finally {
-    busy(btn, false, "Confirm and continue");
-  }
-}
-
-async function onResend() {
-  if (!pending) return;
-  setNotice("confirm-error", "error", "");
-  try {
-    const dest = FAKE ? "" : await signup.resend(pending.username);
-    setNotice("confirm-info", "info", "A new code was sent" + (dest ? " to " + dest : "") + ".");
-  } catch (e) {
-    setNotice("confirm-error", "error", e.message);
-  }
-}
-
-async function onSignIn(ev) {
-  ev.preventDefault();
-  const user = $("username").value.trim();
-  const pw = $("password");
-  if (!user || !pw.value) {
-    setNotice("signin-error", "error", "Enter your username and password.");
-    return;
-  }
-  const btn = $("signin-btn");
-  busy(btn, true, "Signing in…");
-  try {
-    if (FAKE) fakeUser = user;
-    else await auth.signIn(user, pw.value);
-    pw.value = "";
-    await showSignedIn();
-  } catch (e) {
-    setNotice("signin-error", "error", e.message);
-  } finally {
-    pw.value = "";
-    busy(btn, false, "Sign in");
-  }
-}
-
 async function onSave(ev) {
   ev.preventDefault();
   const check = form.validateShop({
@@ -465,7 +339,7 @@ async function onSave(ev) {
     if (res.status === 200 && res.body && res.body.registered === true) {
       savedShop = res.body;
       showSaved();
-      setNotice("page-status", "info", "Saved. Your kiosk can now be matched to this shop.");
+      setNotice("shop-status", "info", "Saved. Your kiosk can now be matched to this shop.");
       return;
     }
     const code = res.body && res.body.error;
@@ -484,36 +358,34 @@ async function onSave(ev) {
   }
 }
 
-function onSignOut() {
-  pending = null;
-  savedShop = null;
-  if (FAKE) fakeUser = null;
-  else auth.signOut();
-  showSignIn("");
+function onSessionChange(signedIn) {
+  if (!signedIn) {
+    savedShop = null;
+    loadedFor = null;
+    if (FAKE) fakeShop = null;
+    hideShop();
+  }
+}
+
+// Called by the portal each time "My shop" is opened while signed in.
+function onShow() {
+  if (!session.isSignedIn()) return;
+  if (loadedFor !== session.currentUser()) {
+    loadShop();
+  } else if (mapState && !$("form-section").hidden) {
+    mapState.map.resize(); // it was hidden while another section was open
+  }
 }
 
 function init() {
-  show("fake-banner", FAKE);
-  $("signup-form").addEventListener("submit", onSignUp);
-  $("confirm-form").addEventListener("submit", onConfirm);
-  $("resend-btn").addEventListener("click", onResend);
-  $("signin-form").addEventListener("submit", onSignIn);
   $("shop-form").addEventListener("submit", onSave);
-  $("show-signin").addEventListener("click", () => showSignIn(""));
-  $("show-signup").addEventListener("click", showSignUp);
-  $("signout-btn").addEventListener("click", onSignOut);
   $("edit-btn").addEventListener("click", () => showForm(savedShop));
   $("cancel-btn").addEventListener("click", () => (savedShop ? showSaved() : null));
   $("locate-btn").addEventListener("click", locate);
   $("lat").addEventListener("input", onCoordInput);
   $("lng").addEventListener("input", onCoordInput);
-  if (!FAKE) {
-    // The token ran out while signed in (the user bar is only visible then).
-    auth.onChange((isIn) => {
-      if (!isIn && !$("user-bar").hidden) showSignIn("Your sign-in has expired. Please sign in again.");
-    });
-  }
-  showSignUp();
+  session.onChange(onSessionChange);
 }
 
 init();
+window.ShredShop = Object.freeze({ onShow: onShow });

@@ -1,20 +1,20 @@
-// Deletion audit page: sign in, enter a session ID, show its signed receipt.
+// "My receipts" section: enter a session ID, show its signed receipt.
+// Sign-in is shared by the whole portal (js/session.js, top bar); this file only reacts to it.
 // Every value from the server is shown with textContent (never innerHTML).
 (function () {
   "use strict";
 
   const cfg = window.SHRED_PRINT_CONFIG;
-  const auth = window.ShredAuth;
+  const session = window.ShredSession;
   const verify = window.ShredVerify;
   const fake = window.ShredFakeData;
-  const FAKE = cfg.USE_FAKE_DATA === true;
+  const FAKE = session.FAKE;
   const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/; // same rule as the backend
 
   const $ = function (id) {
     return document.getElementById(id);
   };
 
-  let skippedSignIn = false; // fake mode only
   let lookupCounter = 0; // ignore answers to older lookups
   let cachedPublicKey = null;
 
@@ -79,9 +79,9 @@
   // ------------------------------------------------------------------ API
 
   async function apiGet(path) {
-    const header = auth.authHeader();
+    const header = session.authHeader();
     if (!header) {
-      showSignedOut("Your sign-in has expired. Please sign in again.");
+      session.signOut(); // the portal shows the sign-in prompt
       throw new Error("signed out");
     }
     let resp;
@@ -103,8 +103,7 @@
       /* non-JSON body */
     }
     if (resp.status === 401) {
-      auth.signOut();
-      showSignedOut("Your sign-in has expired. Please sign in again.");
+      session.signOut(); // token expired or revoked: the portal shows the sign-in prompt
     }
     return { status: resp.status, body: body };
   }
@@ -292,74 +291,24 @@
     renderSignature(sigBox, result);
   }
 
-  function showSignedOut(message) {
-    $("signin-section").hidden = false;
-    $("lookup-section").hidden = true;
-    $("user-bar").hidden = true;
+  // Signed out: forget everything shown (the portal swaps in the sign-in prompt).
+  function clearAll() {
+    lookupCounter++;
     $("receipt").hidden = true;
     $("receipt").textContent = "";
+    $("session-id").value = "";
     setStatus(null, "");
-    const err = $("signin-error");
-    err.hidden = !message;
-    err.textContent = message || "";
-  }
-
-  function showSignedIn() {
-    $("signin-section").hidden = true;
-    $("lookup-section").hidden = false;
-    $("user-bar").hidden = false;
-    $("user-name").textContent = auth.currentUser() || "Fake data mode (not signed in)";
-    $("session-id").focus();
+    $("retry-btn").hidden = true;
   }
 
   function init() {
     if (FAKE) {
-      $("fake-banner").hidden = false;
       $("fake-ids").textContent = fake.ids.join(", ");
       $("fake-help").hidden = false;
-      $("skip-signin").hidden = false;
     }
 
-    auth.onChange(function (signedIn) {
-      if (signedIn) showSignedIn();
-      else if (!skippedSignIn) showSignedOut("");
-    });
-
-    $("signin-form").addEventListener("submit", async function (ev) {
-      ev.preventDefault();
-      const user = $("username").value.trim();
-      const pwField = $("password");
-      const err = $("signin-error");
-      err.hidden = true;
-      if (!user || !pwField.value) {
-        err.textContent = "Enter your username and password.";
-        err.hidden = false;
-        return;
-      }
-      $("signin-btn").disabled = true;
-      $("signin-btn").textContent = "Signing in…";
-      try {
-        await auth.signIn(user, pwField.value);
-      } catch (e) {
-        err.textContent = e.message;
-        err.hidden = false;
-      } finally {
-        pwField.value = ""; // never keep the password around
-        $("signin-btn").disabled = false;
-        $("signin-btn").textContent = "Sign in";
-      }
-    });
-
-    $("skip-signin").addEventListener("click", function () {
-      skippedSignIn = true;
-      showSignedIn();
-    });
-
-    $("signout-btn").addEventListener("click", function () {
-      skippedSignIn = false;
-      lookupCounter++;
-      auth.signOut();
-      showSignedOut("You are signed out.");
+    session.onChange(function (signedIn) {
+      if (!signedIn) clearAll();
     });
 
     $("lookup-form").addEventListener("submit", function (ev) {
@@ -377,7 +326,6 @@
       if (SESSION_ID_RE.test(id)) lookup(id);
     });
 
-    showSignedOut("");
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -3,14 +3,22 @@
 Plain static site (HTML + CSS + JS). No build step, no server code, nothing to install.
 Host the `web-portal/` folder as-is (the `tests/` and this README can be left out).
 
-| Page | What it does |
-|---|---|
-| `index.html` | Home: how Shred Print works, links to the other pages |
-| `audit.html` | Sign in (Cognito), enter a session ID, show its signed deletion receipt and check the signature in the browser |
-| `kiosk.html` | What the kiosk is, Windows requirements, download button |
-| `shop.html` | Shop sign-up (email code, then signed in automatically) and shop registration: name, address, Amazon Location map pin or typed coordinates (`POST /v1/kiosks/me`) |
+**One page, one sign-in.** `index.html` is the whole portal. Sections switch with `#/name` links, so the page
+never reloads and the in-memory sign-in survives moving around. The top bar has **Sign in** / **Create account**
+(or your name and **Sign out**) on every section.
 
-No document is uploaded, downloaded or printed anywhere in the portal. Browser printing is left out on
+| Section | What it does |
+|---|---|
+| `#/home` | How Shred Print works; after sign-in, shortcuts to My receipts and My shop |
+| `#/signin`, `#/signup`, `#/confirm` | One account for everyone: sign in, or sign up → 6-digit email code → signed in automatically |
+| `#/receipts` | Enter a session ID, show its signed deletion receipt and check the signature in the browser (needs sign-in) |
+| `#/shop` | Register or edit your shop: name, address, Amazon Location map pin or typed coordinates (`POST /v1/kiosks/me`, needs sign-in) |
+| `#/kiosk` | What the kiosk is, Windows requirements, download button |
+| `#/app` | Android app download (`downloads/shred-print-vault.apk`, test build) with its SHA-256 |
+
+`audit.html`, `shop.html` and `kiosk.html` only forward old links to their section.
+
+No document is uploaded, downloaded or printed anywhere in the portal (the only downloads are the two apps). Browser printing is left out on
 purpose: it goes through the OS print spooler, which can write the document to disk.
 
 ## Settings: `config.js` (the only file to edit)
@@ -20,7 +28,7 @@ purpose: it goes through the OS print spooler, which can write the document to d
 | `API_URL`, `USER_POOL_ID`, `CLIENT_ID`, `REGION` | Shared backend (TEAM_SETUP.md §2). Public values. |
 | `USE_FAKE_DATA` | `true`: the audit page uses built-in sample receipts and never calls the API. `false`: real sign-in and real receipts. |
 | `KIOSK_DOWNLOAD_URL` | `https://` link to the kiosk app download. Empty = "Download coming soon". |
-| `MAP_STYLE_URL`, `MAP_API_KEY` | Amazon Location map for `shop.html`. The hosted site gets the key at deploy time; empty locally = coordinate boxes only, no map. |
+| `MAP_STYLE_URL`, `MAP_API_KEY` | Amazon Location map for `#/shop`. The hosted site gets the key at deploy time; empty locally = coordinate boxes only, no map. |
 
 Fake sample session IDs (when `USE_FAKE_DATA` is `true`): `test-vector` (real test signature → valid),
 `test-tampered` (one value changed → INVALID), `test-session-1` (signature `AAAA` → INVALID),
@@ -41,10 +49,12 @@ The site must be served over `https` (or `localhost`): the browser only offers W
 
 ## Security notes
 
-- Tokens are kept in memory only (no localStorage/sessionStorage/cookies) and never logged.
-  Reloading or leaving the audit page signs you out.
-- Receipt values are written with `textContent` only. Each page has a Content-Security-Policy:
-  scripts and styles only from the site itself; network calls only to `*.amazonaws.com`.
+- Tokens are kept in memory only (no localStorage/sessionStorage/cookies) and never logged. Switching sections
+  keeps you signed in; reloading or closing the tab signs you out, on purpose. A sign-up password is kept in
+  memory only until the automatic sign-in right after the email code, then dropped.
+- Every server value is written with `textContent` only. Content-Security-Policy: scripts, styles and the map's
+  web worker only from the site itself (MapLibre is copied into `vendor/`, no CDN); network calls only to
+  `*.amazonaws.com`.
 - The signature check never hides a failure: anything it cannot verify is shown as a red "Signature INVALID".
 - `cloud_proven` ("Proven by AWS") and `edge_attested` ("Reported by the kiosk, not verified by AWS")
   are always shown as separate sections; `false` is shown as "No".
@@ -55,5 +65,6 @@ The site must be served over `https` (or `localhost`): the browser only offers W
 node --test "web-portal/tests/*.test.cjs"   # from the repo root; Node 20+, no packages
 ```
 
-They check the browser's canonical JSON against `docs/receipt_test_vector.json` byte for byte and verify
+`router.test.cjs` checks section routing, `shop-form.test.cjs` the shop and sign-up checks and the map circle.
+`verify.test.cjs` checks the browser's canonical JSON against `docs/receipt_test_vector.json` byte for byte and verify
 its signature (valid), plus tampered and malformed signatures (invalid).
