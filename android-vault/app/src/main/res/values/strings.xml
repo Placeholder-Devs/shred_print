@@ -5,7 +5,7 @@
 
     <!-- Sign in -->
     <string name="sign_in_title">Sign in</string>
-    <string name="sign_in_hint_line">Use the account you made on the Shred Print website.</string>
+    <string name="sign_in_hint_line">Sign in with your Shred Print account.</string>
     <string name="username_hint">Username or email</string>
     <string name="password_hint">Password</string>
     <string name="btn_sign_in">Sign in</string>
@@ -14,6 +14,43 @@
     <string name="sign_in_failed">Sign-in failed: %1$s</string>
     <string name="signed_in_as">Signed in as %1$s</string>
     <string name="btn_sign_out">Sign out</string>
+    <string name="btn_go_to_sign_up">New here? Create an account</string>
+
+    <!-- Sign up & confirm email -->
+    <string name="sign_up_title">Create account</string>
+    <string name="sign_up_hint_line">Make a Shred Print account to lock and print documents.</string>
+    <string name="sign_up_username_hint">Username (not your email)</string>
+    <string name="sign_up_email_hint">Email address</string>
+    <string name="sign_up_password_helper">At least 8 characters, with upper case, lower case, and a digit.</string>
+    <string name="btn_create_account">Create account</string>
+    <string name="creating_account">Creating account…</string>
+    <string name="btn_go_to_sign_in">Already have an account? Sign in</string>
+    <string name="confirm_title">Confirm your email</string>
+    <string name="confirm_body_with_dest">We sent a 6-digit code to %1$s.</string>
+    <string name="confirm_body_generic">Enter the 6-digit code from your email to activate this account.</string>
+    <string name="confirm_code_hint">6-digit code</string>
+    <string name="btn_confirm_and_sign_in">Confirm and sign in</string>
+    <string name="confirming_account">Confirming…</string>
+    <string name="btn_resend_code">Send a new code</string>
+    <string name="resending_code">Sending…</string>
+    <string name="btn_back_to_sign_in">Back to sign in</string>
+    <string name="code_resent_with_dest">A new code was sent to %1$s.</string>
+    <string name="code_resent_generic">A new code was sent to your email.</string>
+    <string name="account_confirmed_sign_in">Account confirmed. Sign in to continue.</string>
+    <string name="validation_username_invalid">Username: 3–64 letters, digits, dots, dashes, or underscores (not your email).</string>
+    <string name="validation_email_invalid">Enter a valid email address.</string>
+    <string name="validation_password_weak">Password: at least 8 characters, with upper case, lower case, and a digit.</string>
+    <string name="validation_code_invalid">Enter the 6-digit code from your email.</string>
+    <string name="error_username_exists">That username is taken. Pick another, or sign in if it is yours.</string>
+    <string name="error_invalid_password">The password is too weak: at least 8 characters, with upper case, lower case, and a digit.</string>
+    <string name="error_invalid_parameter">Check the username and email. The username must not be an email address.</string>
+    <string name="error_code_mismatch">That code is wrong. Check the latest email and try again.</string>
+    <string name="error_expired_code">That code has expired. Send a new one.</string>
+    <string name="error_user_not_confirmed">Please confirm your email with the 6-digit code first.</string>
+    <string name="error_not_authorized_confirm">This account is already confirmed. Sign in instead.</string>
+    <string name="error_user_not_found_confirm">No sign-up is waiting for that username.</string>
+    <string name="error_rate_limited">Too many attempts. Wait a few minutes and try again.</string>
+    <string name="error_code_delivery_failure">The email could not be sent. Check the address and try again.</string>
 
     <!-- Flow card -->
     <string name="choose_title">Choose a document</string>
