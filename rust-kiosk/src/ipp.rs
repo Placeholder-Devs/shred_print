@@ -49,8 +49,12 @@ const MAX_IPP_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_IPP_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
 /// Builds a dedicated IPP HTTP client with redirects strictly disabled.
+///
+/// Sends Title-Case header names (`Content-Length`, not `content-length`): some printer
+/// firmware (e.g. HP Ink Tank Wireless 410) ignores lowercase headers and hangs.
 pub fn build_ipp_http_client() -> Result<reqwest::Client, IppError> {
     reqwest::Client::builder()
+        .http1_title_case_headers()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()

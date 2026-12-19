@@ -325,6 +325,80 @@ async fn integration_probe_printer_all_four_classes() {
     }
 }
 
+/// Some printer firmware (seen live on an HP Ink Tank Wireless 410) only recognises
+/// Title-Case HTTP header names: with a lowercase `content-length` it never reads the
+/// body and the probe times out. This mock answers 400 instead of hanging.
+#[tokio::test]
+async fn integration_probe_printer_sends_title_case_headers() {
+    let http = reqwest::Client::new();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock IPP listener");
+    let addr = listener.local_addr().expect("local addr");
+    let uri = format!("ipp://127.0.0.1:{}/ipp/print", addr.port());
+
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept client");
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut buf).await.expect("read request");
+            assert!(n > 0, "unexpected EOF before HTTP headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let title_case = headers.lines().any(|l| l.starts_with("Content-Length:"))
+            && headers.lines().any(|l| l.starts_with("Content-Type:"))
+            && headers.lines().any(|l| l.starts_with("Host:"));
+        let http_resp = if title_case {
+            let content_length: usize = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("Content-Length value");
+            while raw.len() < header_end + content_length {
+                let n = socket.read(&mut buf).await.expect("read body");
+                assert!(n > 0, "unexpected EOF while reading HTTP body");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let req = &raw[header_end..header_end + content_length];
+            let req_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+            let body = build_ipp_printer_attrs_response(
+                req_id,
+                0x0000,
+                "HP834D44",
+                "HP Ink Tank Wireless 410 series",
+                "",
+                &["image/jpeg", "image/pwg-raster"],
+            );
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&body);
+            out
+        } else {
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        };
+        socket.write_all(&http_resp).await.expect("write response");
+        socket.shutdown().await.expect("shutdown socket");
+    });
+
+    let probed = probe_printer(&http, &uri, true)
+        .await
+        .expect("probe succeeds against a printer that needs Title-Case headers");
+    handle.await.expect("mock server task");
+    assert_eq!(
+        probed.make_and_model.as_deref(),
+        Some("HP Ink Tank Wireless 410 series")
+    );
+    assert_eq!(probed.class, PrinterClass::DirectRamOnlyIpp);
+}
+
 #[tokio::test]
 async fn integration_print_locked_buffer_streams_pdf_with_copies_1() {
     let http = reqwest::Client::new();
