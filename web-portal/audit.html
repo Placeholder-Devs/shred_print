@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.amazonaws.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Deletion audit · Shred Print</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="brand" href="index.html"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <nav aria-label="Main">
+        <ul class="nav">
+          <li><a href="index.html">How it works</a></li>
+          <li><a href="audit.html" aria-current="page">Deletion audit</a></li>
+          <li><a href="kiosk.html">Kiosk download</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <div id="fake-banner" class="fake-banner" hidden>
+    <div class="wrap">Fake data mode: receipts on this page are built-in samples, not real sessions.</div>
+  </div>
+
+  <main id="main" class="wrap page">
+    <h1>Deletion audit</h1>
+    <p class="lead">Check the signed receipt that proves your document was shredded after printing.
+      Only the person who sent the print job can see its receipt.</p>
+
+    <!-- 1. Sign in -->
+    <section id="signin-section" class="card card--narrow" aria-labelledby="signin-title">
+      <h2 id="signin-title">Sign in</h2>
+      <p class="muted">Use the same account as the Shred Print phone app.</p>
+      <form id="signin-form" class="form" novalidate>
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <p id="signin-error" class="notice notice--error" role="alert" hidden></p>
+        <button id="signin-btn" class="btn btn--primary" type="submit">Sign in</button>
+      </form>
+      <button id="skip-signin" class="btn btn--ghost" type="button" hidden>Continue without signing in (fake data)</button>
+      <p class="muted small">You stay signed in only while this page is open. Reloading or closing it signs you out.</p>
+    </section>
+
+    <!-- Signed-in bar -->
+    <div id="user-bar" class="user-bar" hidden>
+      <span>Signed in as <strong id="user-name"></strong></span>
+      <button id="signout-btn" class="btn btn--ghost btn--small" type="button">Sign out</button>
+    </div>
+
+    <!-- 2. Look up a receipt -->
+    <section id="lookup-section" class="card" aria-labelledby="lookup-title" hidden>
+      <h2 id="lookup-title">Find a receipt</h2>
+      <form id="lookup-form" class="form form--inline" novalidate>
+        <div class="form__field">
+          <label for="session-id">Session ID</label>
+          <input id="session-id" name="session-id" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" placeholder="e.g. 3f2b9c1e-…">
+        </div>
+        <button id="lookup-btn" class="btn btn--primary" type="submit">Show receipt</button>
+      </form>
+      <p id="fake-help" class="muted small" hidden>Sample IDs: <code id="fake-ids"></code></p>
+      <p id="lookup-status" class="notice" role="status" aria-live="polite" hidden></p>
+      <button id="retry-btn" class="btn btn--ghost btn--small" type="button" hidden>Try again</button>
+    </section>
+
+    <!-- 3. The receipt -->
+    <article id="receipt" class="receipt" aria-live="polite" hidden></article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="js/auth.js"></script>
+  <script src="js/verify.js"></script>
+  <script src="js/fake-data.js"></script>
+  <script src="js/audit.js"></script>
+</body>
+</html>

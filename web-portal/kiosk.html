@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Kiosk download · Shred Print</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="brand" href="index.html"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <nav aria-label="Main">
+        <ul class="nav">
+          <li><a href="index.html">How it works</a></li>
+          <li><a href="audit.html">Deletion audit</a></li>
+          <li><a href="kiosk.html" aria-current="page">Kiosk download</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap page">
+    <h1>Shred Print kiosk for print shops</h1>
+    <p class="lead">The kiosk is a small Windows app for the print-shop computer. A customer reads out a
+      pickup code from their phone; the kiosk prints that one document straight from locked memory,
+      then wipes it. The document is never saved to the shop's disk.</p>
+
+    <section class="card" aria-labelledby="dl-title">
+      <h2 id="dl-title">Download</h2>
+      <p class="muted">Windows 64-bit app.</p>
+      <p>
+        <a id="download-btn" class="btn btn--primary btn--large" href="#" aria-disabled="true">Download coming soon</a>
+      </p>
+      <p id="download-note" class="muted small">The download link is not published yet. Check back soon.</p>
+    </section>
+
+    <div class="two-col">
+      <section class="card" aria-labelledby="req-title">
+        <h2 id="req-title">What you need</h2>
+        <ul class="checklist">
+          <li>A Windows 10 (version 2004 or later) or Windows 11 PC, 64-bit.</li>
+          <li>A real printer on the shop network that speaks IPP (port 631), or a USB/LPD/SMB printer.</li>
+          <li>An internet connection.</li>
+          <li>A kiosk sign-in from the Shred Print team (one account per kiosk).</li>
+        </ul>
+      </section>
+
+      <section class="card" aria-labelledby="does-title">
+        <h2 id="does-title">What the kiosk does</h2>
+        <ul class="checklist">
+          <li>Prints exactly <strong>one copy</strong>, only after the customer taps “Approve 1 Print” on their phone.</li>
+          <li>Decrypts the document only in <strong>locked memory</strong>, never in a file.</li>
+          <li>Refuses “print to PDF”, XPS, OneNote, fax and file printers, so no copy can be saved.</li>
+          <li>Asks Windows to keep its window out of screenshots and screen recordings.</li>
+          <li>Wipes the memory to zeros after printing and reports the wipe to the customer’s phone.</li>
+        </ul>
+      </section>
+    </div>
+
+    <section class="card" aria-labelledby="setup-title">
+      <h2 id="setup-title">Setting it up</h2>
+      <ol class="checklist">
+        <li>Download and open the kiosk app.</li>
+        <li>Sign in with the kiosk account the Shred Print team gave you. The password is typed in the app and never saved.</li>
+        <li>Type or paste your printer’s IPP address, press <strong>Check printer</strong>, then <strong>Use this printer</strong>. It is remembered for next time.</li>
+        <li>When a customer reads out their pickup code, type the 6 characters after <code>ZT</code>.</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="js/kiosk.js"></script>
+</body>
+</html>

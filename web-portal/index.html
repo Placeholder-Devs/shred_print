@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Shred Print: print a private document at any shop, then get signed proof it was destroyed.">
+  <title>Shred Print · Print once, then it's gone</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="brand" href="index.html"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <nav aria-label="Main">
+        <ul class="nav">
+          <li><a href="index.html" aria-current="page">How it works</a></li>
+          <li><a href="audit.html">Deletion audit</a></li>
+          <li><a href="kiosk.html">Kiosk download</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap page">
+    <section class="hero" aria-labelledby="hero-title">
+      <h1 id="hero-title">Print once. Then it’s gone.</h1>
+      <p class="lead">Shred Print lets you print a private document at any print shop without leaving a
+        copy behind: not on the shop’s computer, not in the cloud. Afterwards you get a signed receipt
+        that proves it was destroyed.</p>
+      <div class="actions">
+        <a class="btn btn--primary btn--large" href="audit.html">Check a deletion receipt</a>
+        <a class="btn btn--ghost btn--large" href="kiosk.html">Get the kiosk for your shop</a>
+      </div>
+    </section>
+
+    <section aria-labelledby="how-title">
+      <h2 id="how-title">How Shred Print works</h2>
+      <ol class="steps">
+        <li>
+          <h3>Your phone encrypts it</h3>
+          <p>The app locks your document with a fresh key before it leaves the phone. Only the scrambled
+            copy is uploaded; the key stays with you.</p>
+        </li>
+        <li>
+          <h3>The kiosk prints from memory</h3>
+          <p>At the shop you give a pickup code and tap “Approve 1 Print”. Your phone sends the key sealed so
+            that only that kiosk can open it. The kiosk decrypts and prints one copy in locked memory, then wipes it to zeros.</p>
+        </li>
+        <li>
+          <h3>AWS shreds the cloud copy</h3>
+          <p>As soon as it is printed, denied or expired, the encrypted copy is deleted and the print
+            permission is revoked. A pickup code never works twice.</p>
+        </li>
+        <li>
+          <h3>You get a signed receipt</h3>
+          <p>A receipt signed by AWS KMS proves the deletion. It keeps what AWS proved apart from what
+            the kiosk reported, so it never claims more than is true.</p>
+        </li>
+      </ol>
+    </section>
+
+    <div class="two-col">
+      <section class="card" aria-labelledby="never-title">
+        <h2 id="never-title">What the cloud never sees</h2>
+        <ul class="checklist">
+          <li>Your document in readable form.</li>
+          <li>The key that unlocks it.</li>
+        </ul>
+      </section>
+      <section class="card" aria-labelledby="site-title">
+        <h2 id="site-title">About this website</h2>
+        <p class="muted">This site never uploads, downloads or prints documents. It only shows deletion
+          receipts and the kiosk download. To print, use the Shred Print phone app.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
+  </footer>
+</body>
+</html>
