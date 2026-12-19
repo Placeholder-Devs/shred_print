@@ -61,10 +61,12 @@ real Cognito accounts.
 
 - **Web portal on Amplify:** `WebPortalUrl` in `outputs.json`. Real sign-in and real receipts (the hosted `config.js` is
   generated at deploy time with `USE_FAKE_DATA: false`). Its URL is already allowed by CORS.
-- **Shop self-registration:** shops sign up and register on the portal (`shop.html`: sign up → email code → map pin or
+- **Shop self-registration:** shops sign up and register on the portal (`#/shop`: sign up → email code → map pin or
   coordinates → saved). The kiosk then signs in with that same account and pickups there get `VERIFIED` / `TOO_FAR`.
   Routes `GET` / `POST /v1/kiosks/me` (README §3). Location is self-reported (no admin approval yet).
 - **CloudTrail S3 data events** for `ephemeral/` (audit log, 5–15 min delay; not for the live demo).
+- **Portal is one page with one sign-in** (top bar). The Android test APK is downloadable from `#/app`
+  (`web-portal/downloads/shred-print-vault.apk`); the kiosk `.exe` from `#/kiosk` (GitHub Release `kiosk-v1.0.0`).
 - **CI** (`.github/workflows/ci.yml`): every PR runs Python, portal, Rust (Windows + GUI) and Android tests.
 
 ---

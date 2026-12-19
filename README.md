@@ -11,7 +11,7 @@ Zero-knowledge ephemeral cloud print system: documents are encrypted client-side
 - `policies/` — Cedar schema (`schema.cedarschema.json`), `pickup_policy.cedar`, and local `cedarpy` evaluation tests.
 - `rust-kiosk/` — Pure `zerotrace-core` library (page-aligned `mlock` / Windows `VirtualLock` buffers, ephemeral X25519 kiosk key + KWRAP-v1 unwrap, `aes-gcm`, `zeroize` volatile `0x00` wipe, printer allowlist) and `zerotrace-cli` (`decrypt-verify`, `gate`).
 - `android-vault/` — Kotlin Android app + pure-JVM `CryptoEnvelope` (`AES/GCM/NoPadding`), `KeyWrap` (KWRAP-v1, BouncyCastle X25519) and `VaultApiClient` (`MockWebServer` tested).
-- `web-portal/` — Static site on Amplify Hosting: deletion audit (`audit.html`), shop registration with an Amazon Location map (`shop.html`), kiosk download (`kiosk.html`). No build step; Node tests in `web-portal/tests/`.
+- `web-portal/` — Single-page static site on Amplify Hosting (`index.html`, one in-memory sign-in in the top bar): deletion receipts (`#/receipts`), shop registration with an Amazon Location map (`#/shop`), kiosk download (`#/kiosk`), Android APK download (`#/app`). No build step; Node tests in `web-portal/tests/`.
 - `.github/workflows/ci.yml` — CI: Python, portal, Rust (Windows, `--features gui`) and Android tests on every PR. No AWS access; deploys stay manual.
 - `docs/` — Deterministic cross-language reference vectors: `test_vector.json` (document envelope), `kwrap_test_vector.json` (KWRAP-v1 key wrap) and `receipt_test_vector.json` (signed receipt, test key).
 - `scripts/` — Out-of-band AWS Secrets Manager seeding script (`seed_secrets.sh`) and the KWRAP-v1 vector generator (`gen_kwrap_vector.py`, Python `cryptography`).
@@ -153,7 +153,7 @@ The receipt-signing public key, for verifying `signature_b64`. Any signed-in cal
 - The coordinates are compared once and then dropped: never logged, stored or returned.
 
 #### `GET /v1/kiosks/me` and `POST /v1/kiosks/me` (shop self-registration)
-A shopkeeper registers **their own** kiosk on the web portal (`shop.html`). The kiosk ID is **always the caller's token `sub`**: the kiosk app signs in with the same account, so its pickups are matched to this shop (§4c).
+A shopkeeper registers **their own** kiosk on the web portal (`#/shop`). The kiosk ID is **always the caller's token `sub`**: the kiosk app signs in with the same account, so its pickups are matched to this shop (§4c).
 - **`POST` request:** `{ "shop_name": "Test Print Shop", "address": "12 MG Road, Bengaluru", "lat": 12.9756, "lng": 77.6050 }`. `shop_name` 1–80 and `address` 1–200 characters (whitespace collapsed, no control characters); `lat` −90..90, `lng` −180..180 (numbers). A body `kiosk_id` other than the caller's `sub` → `403 wrong_identity`. Calling it again updates the shop and moves its geofence.
 - **Response (`200 OK`, both methods):** `{ "registered": true, "kiosk_id": "<sub>", "shop_name", "address", "lat", "lng", "radius_m": 200, "location_source": "SELF_REPORTED", "registered_at", "updated_at" }`. `GET` before registering: `{ "registered": false, "kiosk_id": "<sub>", "radius_m": 200 }`.
 - **Errors:** `400 invalid_shop_name` / `invalid_address` / `invalid_location`; `401` not signed in; `503 location_unavailable` (nothing was saved, retry).

@@ -3,11 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
-  <meta name="referrer" content="no-referrer">
+  <!-- One page for the whole portal. Scripts and styles only from this site; network calls only
+       to AWS (Cognito, our API, Amazon Location map). worker-src 'self': the map's web worker is
+       our own file. img-src blob: map sprites. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src https://*.amazonaws.com; worker-src 'self'; child-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <!-- strict-origin: the map key only works from this site, so tile requests must say which
+       site they come from (origin only, never a path). API calls send no referrer at all. -->
+  <meta name="referrer" content="strict-origin">
   <meta name="description" content="Shred Print: print a private document at any shop, then get signed proof it was destroyed.">
   <title>Shred Print · Print once, then it's gone</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css">
   <link rel="stylesheet" href="css/styles.css">
 </head>
 <body>
@@ -15,75 +21,361 @@
 
   <header class="site-header">
     <div class="wrap site-header__inner">
-      <a class="brand" href="index.html"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <a class="brand" href="#/home"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
       <nav aria-label="Main">
         <ul class="nav">
-          <li><a href="index.html" aria-current="page">How it works</a></li>
-          <li><a href="audit.html">Deletion audit</a></li>
-          <li><a href="kiosk.html">Kiosk download</a></li>
-          <li><a href="shop.html">Register your shop</a></li>
+          <li><a href="#/home" data-nav="home">How it works</a></li>
+          <li><a href="#/receipts" data-nav="receipts">My receipts</a></li>
+          <li><a href="#/shop" data-nav="shop">My shop</a></li>
+          <li><a href="#/kiosk" data-nav="kiosk">Kiosk</a></li>
+          <li><a href="#/app" data-nav="app">Phone app</a></li>
         </ul>
       </nav>
+      <div class="auth-area" id="auth-area">
+        <span id="auth-signed-out">
+          <a class="btn btn--ghost btn--small" href="#/signin" id="header-signin">Sign in</a>
+          <a class="btn btn--primary btn--small" href="#/signup" id="header-signup">Create account</a>
+        </span>
+        <span id="auth-signed-in" hidden>
+          <span class="auth-user">Signed in as <strong id="header-user"></strong></span>
+          <button id="signout-btn" class="btn btn--ghost btn--small" type="button">Sign out</button>
+        </span>
+      </div>
     </div>
   </header>
 
+  <div id="fake-banner" class="fake-banner" hidden>
+    <div class="wrap">Fake data mode: nothing is sent to Shred Print. Any username and password sign in; any 6-digit code confirms a sign-up.</div>
+  </div>
+
   <main id="main" class="wrap page">
-    <section class="hero" aria-labelledby="hero-title">
-      <h1 id="hero-title">Print once. Then it’s gone.</h1>
-      <p class="lead">Shred Print lets you print a private document at any print shop without leaving a
-        copy behind: not on the shop’s computer, not in the cloud. Afterwards you get a signed receipt
-        that proves it was destroyed.</p>
-      <div class="actions">
-        <a class="btn btn--primary btn--large" href="audit.html">Check a deletion receipt</a>
-        <a class="btn btn--ghost btn--large" href="kiosk.html">Get the kiosk for your shop</a>
-        <a class="btn btn--ghost btn--large" href="shop.html">Register your shop</a>
+    <p id="global-status" class="notice notice--info" role="status" aria-live="polite" hidden></p>
+
+    <!-- ============================================================ Home -->
+    <section id="view-home" class="view" data-view="home">
+      <section class="hero" aria-labelledby="hero-title">
+        <h1 id="hero-title" tabindex="-1">Print once. Then it’s gone.</h1>
+        <p class="lead">Shred Print lets you print a private document at any print shop without leaving a
+          copy behind: not on the shop’s computer, not in the cloud. Afterwards you get a signed receipt
+          that proves it was destroyed.</p>
+        <div id="home-signed-in" class="card" hidden>
+          <h2>Welcome back, <span id="home-user"></span></h2>
+          <div class="actions">
+            <a class="btn btn--primary btn--large" href="#/receipts">My receipts</a>
+            <a class="btn btn--ghost btn--large" href="#/shop">My shop</a>
+          </div>
+        </div>
+        <div class="actions" id="home-actions">
+          <a class="btn btn--primary btn--large" href="#/app">Get the phone app</a>
+          <a class="btn btn--ghost btn--large" href="#/kiosk">Get the kiosk for your shop</a>
+          <a class="btn btn--ghost btn--large" href="#/receipts">Check a deletion receipt</a>
+        </div>
+      </section>
+
+      <section aria-labelledby="how-title">
+        <h2 id="how-title">How Shred Print works</h2>
+        <ol class="steps">
+          <li>
+            <h3>Your phone encrypts it</h3>
+            <p>The app locks your document with a fresh key before it leaves the phone. Only the scrambled
+              copy is uploaded; the key stays with you.</p>
+          </li>
+          <li>
+            <h3>The kiosk prints from memory</h3>
+            <p>At the shop you give a pickup code and tap “Approve 1 Print”. Your phone sends the key sealed so
+              that only that kiosk can open it. The kiosk decrypts and prints one copy in locked memory, then wipes it to zeros.</p>
+          </li>
+          <li>
+            <h3>AWS shreds the cloud copy</h3>
+            <p>As soon as it is printed, denied or expired, the encrypted copy is deleted and the print
+              permission is revoked. A pickup code never works twice.</p>
+          </li>
+          <li>
+            <h3>You get a signed receipt</h3>
+            <p>A receipt signed by AWS KMS proves the deletion. It keeps what AWS proved apart from what
+              the kiosk reported, so it never claims more than is true.</p>
+          </li>
+        </ol>
+      </section>
+
+      <div class="two-col">
+        <section class="card" aria-labelledby="never-title">
+          <h2 id="never-title">What the cloud never sees</h2>
+          <ul class="checklist">
+            <li>Your document in readable form.</li>
+            <li>The key that unlocks it.</li>
+          </ul>
+        </section>
+        <section class="card" aria-labelledby="site-title">
+          <h2 id="site-title">About this website</h2>
+          <p class="muted">This site never uploads, downloads or prints documents. It shows deletion
+            receipts, lets print shops register, and offers the phone app and kiosk downloads.
+            Printing only happens on the Shred Print kiosk.</p>
+        </section>
       </div>
     </section>
 
-    <section aria-labelledby="how-title">
-      <h2 id="how-title">How Shred Print works</h2>
-      <ol class="steps">
-        <li>
-          <h3>Your phone encrypts it</h3>
-          <p>The app locks your document with a fresh key before it leaves the phone. Only the scrambled
-            copy is uploaded; the key stays with you.</p>
-        </li>
-        <li>
-          <h3>The kiosk prints from memory</h3>
-          <p>At the shop you give a pickup code and tap “Approve 1 Print”. Your phone sends the key sealed so
-            that only that kiosk can open it. The kiosk decrypts and prints one copy in locked memory, then wipes it to zeros.</p>
-        </li>
-        <li>
-          <h3>AWS shreds the cloud copy</h3>
-          <p>As soon as it is printed, denied or expired, the encrypted copy is deleted and the print
-            permission is revoked. A pickup code never works twice.</p>
-        </li>
-        <li>
-          <h3>You get a signed receipt</h3>
-          <p>A receipt signed by AWS KMS proves the deletion. It keeps what AWS proved apart from what
-            the kiosk reported, so it never claims more than is true.</p>
-        </li>
-      </ol>
+    <!-- ============================================================ Sign in -->
+    <section id="view-signin" class="view" data-view="signin" hidden>
+      <section class="card card--narrow" aria-labelledby="signin-title">
+        <h1 id="signin-title" tabindex="-1">Sign in</h1>
+        <p class="muted">One account for the phone app, your receipts and your shop.</p>
+        <form id="signin-form" class="form" novalidate>
+          <label for="username">Username or email</label>
+          <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+          <p id="signin-error" class="notice notice--error" role="alert" hidden></p>
+          <button id="signin-btn" class="btn btn--primary" type="submit">Sign in</button>
+        </form>
+        <p class="muted small">New here? <a href="#/signup">Create an account</a></p>
+        <p class="muted small">You stay signed in while you use this site. Reloading or closing the tab signs you out,
+          and nothing about your sign-in is saved in the browser.</p>
+      </section>
     </section>
 
-    <div class="two-col">
-      <section class="card" aria-labelledby="never-title">
-        <h2 id="never-title">What the cloud never sees</h2>
-        <ul class="checklist">
-          <li>Your document in readable form.</li>
-          <li>The key that unlocks it.</li>
-        </ul>
+    <!-- ============================================================ Sign up -->
+    <section id="view-signup" class="view" data-view="signup" hidden>
+      <section class="card card--narrow" aria-labelledby="signup-title">
+        <h1 id="signup-title" tabindex="-1">Create an account</h1>
+        <p class="muted">Use it in the phone app to print, or on your shop's kiosk.</p>
+        <form id="signup-form" class="form" novalidate>
+          <label for="su-username">Username</label>
+          <input id="su-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+          <p class="muted small">Letters, digits, dots, dashes or underscores. Not your email address.</p>
+          <label for="su-email">Email</label>
+          <input id="su-email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" required>
+          <label for="su-password">Password</label>
+          <input id="su-password" name="password" type="password" autocomplete="new-password" required>
+          <p class="muted small">At least 8 characters, with upper case, lower case and a digit.</p>
+          <p id="signup-error" class="notice notice--error" role="alert" hidden></p>
+          <button id="signup-btn" class="btn btn--primary" type="submit">Create account</button>
+        </form>
+        <p class="muted small">Already have an account? <a href="#/signin">Sign in</a></p>
       </section>
-      <section class="card" aria-labelledby="site-title">
-        <h2 id="site-title">About this website</h2>
-        <p class="muted">This site never uploads, downloads or prints documents. It only shows deletion
-          receipts and the kiosk download. To print, use the Shred Print phone app.</p>
+    </section>
+
+    <!-- ============================================================ Confirm email -->
+    <section id="view-confirm" class="view" data-view="confirm" hidden>
+      <section class="card card--narrow" aria-labelledby="confirm-title">
+        <h1 id="confirm-title" tabindex="-1">Check your email</h1>
+        <p id="confirm-hint" class="muted">We sent a 6-digit code to your email.</p>
+        <form id="confirm-form" class="form" novalidate>
+          <label for="code">Code</label>
+          <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+          <p id="confirm-error" class="notice notice--error" role="alert" hidden></p>
+          <p id="confirm-info" class="notice notice--info" role="status" hidden></p>
+          <button id="confirm-btn" class="btn btn--primary" type="submit">Confirm and sign in</button>
+        </form>
+        <button id="resend-btn" class="btn btn--ghost btn--small" type="button">Send a new code</button>
       </section>
-    </div>
+    </section>
+
+    <!-- ============================================================ My receipts -->
+    <section id="view-receipts" class="view" data-view="receipts" hidden>
+      <h1 tabindex="-1">Deletion receipts</h1>
+      <p class="lead">Check the signed receipt that proves your document was shredded after printing.
+        Only the person who sent the print job can see its receipt.</p>
+
+      <section class="card card--narrow signin-prompt" data-signed-out aria-label="Sign in needed">
+        <h2>Sign in to see your receipts</h2>
+        <p class="muted">Use the same account as the Shred Print phone app.</p>
+        <div class="actions">
+          <a class="btn btn--primary" href="#/signin" data-return="receipts">Sign in</a>
+          <a class="btn btn--ghost" href="#/signup" data-return="receipts">Create account</a>
+        </div>
+      </section>
+
+      <section id="lookup-section" class="card" aria-labelledby="lookup-title" data-signed-in hidden>
+        <h2 id="lookup-title">Find a receipt</h2>
+        <form id="lookup-form" class="form form--inline" novalidate>
+          <div class="form__field">
+            <label for="session-id">Session ID</label>
+            <input id="session-id" name="session-id" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" placeholder="e.g. 3f2b9c1e-…">
+          </div>
+          <button id="lookup-btn" class="btn btn--primary" type="submit">Show receipt</button>
+        </form>
+        <p id="fake-help" class="muted small" hidden>Sample IDs: <code id="fake-ids"></code></p>
+        <p id="lookup-status" class="notice" role="status" aria-live="polite" hidden></p>
+        <button id="retry-btn" class="btn btn--ghost btn--small" type="button" hidden>Try again</button>
+      </section>
+
+      <article id="receipt" class="receipt" aria-live="polite" hidden></article>
+    </section>
+
+    <!-- ============================================================ My shop -->
+    <section id="view-shop" class="view" data-view="shop" hidden>
+      <h1 tabindex="-1">Your print shop</h1>
+      <p class="lead">Register where your shop is, then sign in on your kiosk with the same account.
+        Customers' phones use it to check they are at the right shop before they approve a print.</p>
+
+      <section class="card card--narrow signin-prompt" data-signed-out aria-label="Sign in needed">
+        <h2>Sign in to register your shop</h2>
+        <p class="muted">Your kiosk signs in with this same account.</p>
+        <div class="actions">
+          <a class="btn btn--primary" href="#/signin" data-return="shop">Sign in</a>
+          <a class="btn btn--ghost" href="#/signup" data-return="shop">Create account</a>
+        </div>
+      </section>
+
+      <p id="shop-status" class="notice" role="status" aria-live="polite" hidden></p>
+
+      <section id="saved-section" class="card" aria-labelledby="saved-title" hidden>
+        <h2 id="saved-title">Your shop is registered</h2>
+        <dl id="saved-facts" class="facts"></dl>
+        <p class="muted small">Location reported by you (the shop). Shred Print does not check it yet.</p>
+        <div class="actions">
+          <button id="edit-btn" class="btn btn--primary" type="button">Edit shop details</button>
+          <a class="btn btn--ghost" href="#/kiosk">Get the kiosk app</a>
+        </div>
+        <p class="muted small">On the kiosk, sign in with this same account. Its pickups are then matched to this shop.</p>
+      </section>
+
+      <section id="form-section" class="card" aria-labelledby="form-title" hidden>
+        <h2 id="form-title">Your shop</h2>
+        <form id="shop-form" class="form" novalidate>
+          <label for="shop-name">Shop name</label>
+          <input id="shop-name" name="shop_name" type="text" maxlength="80" autocomplete="organization" required>
+          <p id="err-shop_name" class="field-error" hidden></p>
+
+          <label for="address">Address</label>
+          <input id="address" name="address" type="text" maxlength="200" autocomplete="street-address" required>
+          <p id="err-address" class="field-error" hidden></p>
+
+          <p class="label">Location</p>
+          <p class="muted small">Drag the pin onto your shop, click the map, use your current location, or type the
+            coordinates. Phones within <strong>200 m</strong> of this point count as "at your shop".</p>
+          <div class="map-tools">
+            <button id="locate-btn" class="btn btn--ghost btn--small" type="button">Use my current location</button>
+            <span id="locate-status" class="muted small" role="status" aria-live="polite"></span>
+          </div>
+          <div id="map" class="shop-map" role="application" aria-label="Map: drag the pin onto your shop"></div>
+          <p id="map-note" class="notice notice--warn" hidden></p>
+
+          <div class="coord-row">
+            <div class="form__field">
+              <label for="lat">Latitude</label>
+              <input id="lat" name="lat" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 12.9756">
+            </div>
+            <div class="form__field">
+              <label for="lng">Longitude</label>
+              <input id="lng" name="lng" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 77.6050">
+            </div>
+          </div>
+          <p class="muted small">Tip: in Google Maps, right-click your shop and click the first line (the coordinates),
+            then paste it into the Latitude box: both boxes are filled.</p>
+          <p id="err-lat" class="field-error" hidden></p>
+          <p id="err-lng" class="field-error" hidden></p>
+
+          <p id="save-error" class="notice notice--error" role="alert" hidden></p>
+          <div class="actions">
+            <button id="save-btn" class="btn btn--primary" type="submit">Save shop</button>
+            <button id="cancel-btn" class="btn btn--ghost" type="button" hidden>Cancel</button>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <!-- ============================================================ Kiosk -->
+    <section id="view-kiosk" class="view" data-view="kiosk" hidden>
+      <h1 tabindex="-1">Shred Print kiosk for print shops</h1>
+      <p class="lead">The kiosk is a small Windows app for the print-shop computer. A customer reads out a
+        pickup code from their phone; the kiosk prints that one document straight from locked memory,
+        then wipes it. The document is never saved to the shop's disk.</p>
+
+      <section class="card" aria-labelledby="dl-title">
+        <h2 id="dl-title">Download</h2>
+        <p class="muted">Windows 64-bit app.</p>
+        <p>
+          <a id="download-btn" class="btn btn--primary btn--large" href="#/kiosk" aria-disabled="true">Download coming soon</a>
+        </p>
+        <p id="download-note" class="muted small">The download link is not published yet. Check back soon.</p>
+      </section>
+
+      <div class="two-col">
+        <section class="card" aria-labelledby="req-title">
+          <h2 id="req-title">What you need</h2>
+          <ul class="checklist">
+            <li>A Windows 10 (version 2004 or later) or Windows 11 PC, 64-bit.</li>
+            <li>A real printer on the shop network that speaks IPP (port 631), or a USB/LPD/SMB printer.</li>
+            <li>An internet connection.</li>
+            <li>A Shred Print account with your shop registered: <a href="#/shop">My shop</a> (one account per kiosk).</li>
+          </ul>
+        </section>
+
+        <section class="card" aria-labelledby="does-title">
+          <h2 id="does-title">What the kiosk does</h2>
+          <ul class="checklist">
+            <li>Prints exactly <strong>one copy</strong>, only after the customer taps “Approve 1 Print” on their phone.</li>
+            <li>Decrypts the document only in <strong>locked memory</strong>, never in a file.</li>
+            <li>Refuses “print to PDF”, XPS, OneNote, fax and file printers, so no copy can be saved.</li>
+            <li>Asks Windows to keep its window out of screenshots and screen recordings.</li>
+            <li>Wipes the memory to zeros after printing and reports the wipe to the customer’s phone.</li>
+          </ul>
+        </section>
+      </div>
+
+      <section class="card" aria-labelledby="setup-title">
+        <h2 id="setup-title">Setting it up</h2>
+        <ol class="checklist">
+          <li><a href="#/signup">Create an account</a> and register your shop under <a href="#/shop">My shop</a>.</li>
+          <li>Download and open the kiosk app.</li>
+          <li>Sign in on the kiosk with that same account. The password is typed in the app and never saved.</li>
+          <li>Type or paste your printer’s IPP address, press <strong>Check printer</strong>, then <strong>Use this printer</strong>. It is remembered for next time.</li>
+          <li>When a customer reads out their pickup code, type the 6 characters after <code>ZT</code>.</li>
+        </ol>
+      </section>
+    </section>
+
+    <!-- ============================================================ Phone app -->
+    <section id="view-app" class="view" data-view="app" hidden>
+      <h1 tabindex="-1">Shred Print phone app (Android)</h1>
+      <p class="lead">The app encrypts your document on the phone, gives you a pickup code for the shop,
+        and asks you to approve exactly one print. Afterwards it shows the signed deletion receipt.</p>
+
+      <section class="card" aria-labelledby="apk-title">
+        <h2 id="apk-title">Download</h2>
+        <p class="muted">Android 8.0 or newer. Test build (not from the Play Store).</p>
+        <p><a id="apk-btn" class="btn btn--primary btn--large" href="downloads/shred-print-vault.apk" download>Download for Android (APK)</a></p>
+        <p class="muted small">SHA-256: <code id="apk-sha" class="hash">2486e7d0d81456731b764288ce4aa3322088d4720e73308471d4f9982ed63600</code></p>
+      </section>
+
+      <div class="two-col">
+        <section class="card" aria-labelledby="install-title">
+          <h2 id="install-title">Installing it</h2>
+          <ol class="checklist">
+            <li>Open the downloaded file on your phone.</li>
+            <li>Android warns about apps from unknown sources: allow it for your browser or file manager, just for this install.</li>
+            <li>If an older Shred Print app is installed and Android refuses, uninstall the old one first.</li>
+            <li>Sign in with your Shred Print account (<a href="#/signup">create one</a> if you don't have it).</li>
+          </ol>
+        </section>
+        <section class="card" aria-labelledby="perm-title">
+          <h2 id="perm-title">What it asks for</h2>
+          <ul class="checklist">
+            <li><strong>Internet</strong>: to upload only the encrypted copy and talk to the kiosk.</li>
+            <li><strong>Location</strong> (optional): checked once against the shop's registered spot before you approve. Never stored.</li>
+          </ul>
+        </section>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
     <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
   </footer>
+
+  <script src="config.js"></script>
+  <script src="js/auth.js"></script>
+  <script src="js/session.js"></script>
+  <script src="js/signup.js"></script>
+  <script src="js/router.js"></script>
+  <script src="js/verify.js"></script>
+  <script src="js/fake-data.js"></script>
+  <script src="js/shop-form.js"></script>
+  <script src="js/kiosk.js"></script>
+  <script src="js/audit.js"></script>
+  <script type="module" src="js/shop.js"></script>
+  <script src="js/app.js"></script>
 </body>
 </html>

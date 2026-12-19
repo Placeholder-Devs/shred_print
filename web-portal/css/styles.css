@@ -601,3 +601,29 @@ h3 {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------------------------------------------------------------- single-page portal */
+
+.auth-area {
+  display: flex;
+  align-items: center;
+}
+.auth-area > span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.auth-user {
+  color: var(--ink-soft);
+  font-size: 0.95rem;
+}
+.view h1:focus {
+  outline: none;
+}
+.signin-prompt .actions {
+  margin-top: 12px;
+}
+.hash {
+  word-break: break-all;
+}
