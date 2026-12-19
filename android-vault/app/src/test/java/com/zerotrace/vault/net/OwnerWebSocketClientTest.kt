@@ -21,6 +21,17 @@ import java.util.concurrent.atomic.AtomicReference
 
 class OwnerWebSocketClientTest {
 
+    /**
+     * Mock-server side of a WebSocket that answers the client's close frame, like a real
+     * server does. Without it the closing handshake never finishes, and MockWebServer.shutdown()
+     * waits ~5 s and then throws "Gave up waiting for queue to shut down" (flaky on slow CI).
+     */
+    private open class ServerSocket : WebSocketListener() {
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+    }
+
     private lateinit var server: MockWebServer
 
     @Before
@@ -48,7 +59,7 @@ class OwnerWebSocketClientTest {
         val relayPayloadRef = AtomicReference<String>()
 
         server.enqueue(
-            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            MockResponse().withWebSocketUpgrade(object : ServerSocket() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     webSocket.send("""{"event":"session.paired","session_id":"sess-1","kiosk_id":"kiosk-sub-1"}""")
                     webSocket.send("""{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"Direct RAM-Only IPP","printer_name":"HP M404"}""")
@@ -169,14 +180,14 @@ class OwnerWebSocketClientTest {
         val connectCount = AtomicInteger(0)
 
         server.enqueue(
-            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            MockResponse().withWebSocketUpgrade(object : ServerSocket() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     webSocket.close(1011, "simulated_drop")
                 }
             })
         )
         server.enqueue(
-            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+            MockResponse().withWebSocketUpgrade(ServerSocket())
         )
 
         val wsUrl = server.url("/prod").toString().replaceFirst("http://", "ws://")
