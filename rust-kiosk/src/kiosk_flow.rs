@@ -173,7 +173,10 @@ pub struct KioskSessionOutcome {
     pub wipe_panel: String,
 }
 
-/// Builds a reusable HTTPS/HTTP client for Cognito, API Gateway, S3, and IPP.
+/// Builds a reusable HTTPS/HTTP client for Cognito, API Gateway, and S3.
+///
+/// IPP calls enforce no redirects independently inside `crate::ipp` so S3
+/// presigned GET redirects remain unaffected.
 pub fn build_http_client() -> Result<reqwest::Client, KioskFlowError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))

@@ -294,7 +294,7 @@ pub fn show(ui: &mut egui::Ui, state: &WipedState) -> WipedAction {
                 ui.add(
                     Label::new(
                         RichText::new(
-                            "Document was larger than the OS lock limit; it was still wiped.",
+                            "Buffer wasn't OS-locked (lock limit or permission); it was still wiped.",
                         )
                         .font(FontId::proportional(14.0))
                         .color(theme::WARN),
