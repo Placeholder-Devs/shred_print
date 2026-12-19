@@ -31,6 +31,8 @@ const REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 pub struct WipedState {
     pub telemetry: WipeTelemetry,
     pub attestation_sent: Option<bool>,
+    /// `(encrypted, rendered_raster, printer_confirmed)` for the printed job, if known.
+    pub printer_link: Option<(bool, bool, bool)>,
     pub wiped_at: Instant,
     pub anim_duration: Duration,
     pub motion_enabled: bool,
@@ -301,6 +303,22 @@ pub fn show(ui: &mut egui::Ui, state: &WipedState) -> WipedAction {
                     )
                     .wrap(),
                 );
+            }
+
+            if let Some((encrypted, rendered, confirmed)) = state.printer_link {
+                if encrypted {
+                    theme::kv_row(ui, "Printer link", "encrypted (TLS)", theme::OK);
+                } else {
+                    theme::kv_row(ui, "Printer link", "not encrypted", theme::WARN);
+                }
+                if rendered {
+                    theme::kv_row(ui, "Sent as", "page image (made in RAM)", theme::INK);
+                }
+                if confirmed {
+                    theme::kv_row(ui, "Printer reply", "job accepted", theme::OK);
+                } else {
+                    theme::kv_row(ui, "Printer reply", "none (whole document sent)", theme::WARN);
+                }
             }
 
             ui.add_space(8.0);

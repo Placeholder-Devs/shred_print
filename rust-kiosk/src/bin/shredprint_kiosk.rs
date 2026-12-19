@@ -10,6 +10,10 @@ use zerotrace_core::gui::app::ShredPrintApp;
 use zerotrace_core::gui::win32::{SingleInstanceGuard, SINGLE_INSTANCE_MUTEX_NAME};
 
 fn main() -> eframe::Result {
+    // Before any document is handled: ask the OS not to write crash dumps of this process
+    // (they would contain decrypted document memory).
+    let _hardening = zerotrace_core::hardening::harden_process();
+
     let _instance_guard = match SingleInstanceGuard::try_acquire(SINGLE_INSTANCE_MUTEX_NAME) {
         Some(guard) => guard,
         None => return Ok(()),

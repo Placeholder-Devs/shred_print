@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cognito::{load_credentials, sign_in_password, CognitoError, CognitoTokens};
 use crate::ipp::{
-    detect_document_format, print_locked_buffer, probe_printer, resolve_ipp_http_url, IppError,
-    PrintJobResult,
+    detect_document_format, print_locked_buffer_with_plan, probe_printer_with_plan,
+    resolve_ipp_http_url, IppError, PrintJobResult, PrintOptions, PrintPlan,
 };
 use crate::kwrap::{KioskKeypair, KwrapError};
 use crate::pickup::{
@@ -189,22 +189,25 @@ async fn probe_or_fallback_printer(
     printer_uri: &str,
     allow_local_mock_ipp: bool,
     allow_unknown_printer: bool,
-) -> Result<PrinterInfo, KioskFlowError> {
+) -> Result<(PrinterInfo, PrintPlan), KioskFlowError> {
     // Always enforce the printer allowlist/URI rules first; never fall back on rejected targets.
     let (_, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
-    match probe_printer(http, printer_uri, allow_local_mock_ipp).await {
-        Ok(info) => Ok(info),
+    match probe_printer_with_plan(http, printer_uri, allow_local_mock_ipp).await {
+        Ok(pair) => Ok(pair),
         Err(err) => {
             if allow_unknown_printer
                 && !matches!(err, IppError::Allowlist(_) | IppError::InvalidUri { .. })
             {
-                Ok(PrinterInfo {
-                    name: canonical_ipp_uri.clone(),
-                    class: PrinterClass::Unknown,
-                    uri: canonical_ipp_uri,
-                    make_and_model: None,
-                    supported_formats: Vec::new(),
-                })
+                Ok((
+                    PrinterInfo {
+                        name: canonical_ipp_uri.clone(),
+                        class: PrinterClass::Unknown,
+                        uri: canonical_ipp_uri,
+                        make_and_model: None,
+                        supported_formats: Vec::new(),
+                    },
+                    PrintPlan::default(),
+                ))
             } else {
                 Err(err.into())
             }
@@ -246,7 +249,9 @@ where
     let kiosk_id = tokens.sub.clone();
 
     // 1. Validate allowlist always; reuse pre-probed info when supplied, otherwise probe now.
-    let printer = match pre_probed_printer {
+    //    Either way the print plan (encrypted endpoint, in-RAM raster) is read from the printer
+    //    here, before the pickup code is used up.
+    let (printer, plan) = match pre_probed_printer {
         Some(info) => {
             if let Err(err) = resolve_ipp_http_url(&opts.printer_uri, opts.allow_local_mock_ipp) {
                 return Err(KioskJobFailure {
@@ -255,7 +260,13 @@ where
                     print_used_up: false,
                 });
             }
-            info.clone()
+            // A failed refresh keeps the pre-probed info and the safe default plan
+            // (document sent unchanged over the configured URI).
+            let plan = probe_printer_with_plan(http, &opts.printer_uri, opts.allow_local_mock_ipp)
+                .await
+                .map(|(_, plan)| plan)
+                .unwrap_or_default();
+            (info.clone(), plan)
         }
         None => match probe_or_fallback_printer(
             http,
@@ -535,12 +546,15 @@ where
     on_event(KioskEvent::PageEstimate(page_estimate));
     on_event(KioskEvent::Decrypted(pre_view));
 
-    // 11. Stream locked buffer over IPP port 631 (hardcoded copies=1, zero spool files).
-    let print_res = print_locked_buffer(
+    // 11. Stream locked buffer over IPP (hardcoded copies=1, zero spool files): images are
+    //     rendered to PWG Raster in locked RAM and the link is TLS when the printer offers it.
+    let print_res = print_locked_buffer_with_plan(
         http,
         &opts.printer_uri,
         job.plaintext(),
         opts.allow_local_mock_ipp,
+        PrintOptions::default(),
+        &plan,
     )
     .await;
 
@@ -627,7 +641,7 @@ pub async fn run_kiosk_session_with_output<W: Write>(
     let _ = writeln!(out, "KIOSK_SUB={}", tokens.sub);
 
     // 2. Probe IPP printer on port 631 (allowlist enforced).
-    let printer = probe_or_fallback_printer(
+    let (printer, _plan) = probe_or_fallback_printer(
         &http,
         &opts.printer_uri,
         opts.allow_local_mock_ipp,

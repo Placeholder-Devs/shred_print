@@ -129,6 +129,23 @@ cargo check --target x86_64-pc-windows-gnu --features gui --bin shredprint-kiosk
   - Both flags are reported **honestly** everywhere (CLI, pre-wipe/post-wipe panels, and GUI) and are never hardcoded to `true`.
   - Wipe verification zeroes buffers with `zeroize::Zeroize` and checks every byte is `0x00` using `core::ptr::read_volatile` wrapped in `std::hint::black_box`.
 
+## Encrypted Printer Link, In-RAM Page Rendering & Crash Dumps
+
+The printer probe (before the pickup code is used) also builds a **print plan** (`ipp::extract_print_plan`). Check what it finds with `zerotrace-cli probe-printer --printer ipp://<ip>/ipp/print` (prints `ENCRYPTED_ENDPOINT=` and `RASTER_RENDERING=` lines; read-only, prints nothing on paper).
+
+- **Encrypted printer link (`ipps://`, Windows):**
+  - Configure the printer as plain `ipp://<ip>/ipp/print`. If the printer advertises an `ipps://` endpoint on the **same host** (`printer-uri-supported`), the document is sent over TLS. An endpoint on another host is ignored.
+  - Uses Windows SChannel (`native-tls`) for this hop only, because many printers offer only TLS 1.2 RSA/CBC suites that rustls refuses (seen live on an HP Ink Tank Wireless 410). AWS traffic still uses rustls.
+  - Printers use self-signed certificates, so the certificate is **not** CA-checked: this stops passive eavesdropping on the shop network, **not** an active attacker impersonating the printer. Its SHA-256 is returned in `PrintJobResult::printer_cert_sha256` (pinning is a possible next step).
+  - If the advertised endpoint can't be reached, the kiosk falls back to the configured plain URI **before any document byte is sent** and reports `encrypted = false` (GUI wipe screen: "Printer link: not encrypted"). An explicitly configured `ipps://` URI never falls back. Non-Windows builds have no printer TLS and always report `encrypted = false`.
+- **In-RAM page rendering (`src/raster.rs`):**
+  - Low-cost printers decode and scale JPEGs on a tiny CPU (minutes per page). When the printer accepts `image/pwg-raster`, a JPEG/PNG is rendered on the kiosk into a ready-to-print one-page PWG Raster (PWG 5102.4) at the printer's resolution (closest to 300 dpi), fitted with 0.25 in margins, EXIF orientation applied, landscape rotated to the portrait page, alpha on white. This also makes PNG printable on printers without `image/png`. About 0.5 s for a full A4 page at 300 dpi (release build).
+  - Decoded pixels, scanlines and the encoded page are `LockedBuffer`s (page-locked where the OS allows, zeroized on drop); `PrintJobResult::raster_pinned` reports the real lock status. The JPEG/PNG decoders keep internal working buffers on the normal heap that are not locked or wiped (never written to disk): small for baseline JPEG and PNG, but for a progressive JPEG the whole image's DCT coefficients. `raster_pinned` is `true` only if every buffer the kiosk owns (decoded image, scanlines, page) was locked.
+  - PDFs are sent unchanged (no PDF renderer); if rendering fails, the original document is sent as before.
+- **Print-Job timeout:** 300 s to connect and send (`ipp::PRINT_JOB_TIMEOUT`), up from 30 s: slow inkjets read the document only as fast as they print.
+- **Printer never replies (`printer_confirmed`):** some printers print but never send the `Print-Job` reply (seen live: HP Ink Tank Wireless 410 over TLS). Once the whole document is sent the kiosk waits 30 s, half-closes its side (TCP FIN; on TLS the TCP socket under the session, not a TLS close_notify, so a late reply can still be read), waits 15 s more, then finishes with `printer_confirmed = false`. A printer that closes the connection without a reply is treated the same. The document is still wiped and the wipe attestation still sent; the GUI wipe screen shows "Printer reply: none", the recent-jobs list says "Sent" instead of "Printed", and the CLI prints `printer_confirmed=false`. This only means the whole job was sent, **not** that the printer accepted it or that a page came out. A reply that starts but never finishes is an error.
+- **Crash dumps (`src/hardening.rs`):** at start-up `shredprint-kiosk` and the document-handling CLI commands call `harden_process()`. Windows: excludes the executable from Windows Error Reporting for the current user (`WerAddExcludedApplication`, an `HKCU` registry entry) and disables the crash dialog; an admin-configured dump policy could still override it. Linux: `PR_SET_DUMPABLE=0` (also blocks same-user ptrace) and `RLIMIT_CORE=0`. Nothing here stops an administrator from reading process memory.
+
 ## Arch Linux / Linux `RLIMIT_MEMLOCK` & `CAP_IPC_LOCK` Notes
 
 On this host (BlackArch / Arch Linux derivative), `ulimit -l` and `prlimit --memlock` report:

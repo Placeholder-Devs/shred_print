@@ -12,6 +12,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::locked_mem::LockedBuffer;
+use crate::raster::{self, PageSize, RasterColor, RasterTarget};
 use crate::printer::{
     check_virtual_printer_metadata, validate_printer_target, PrinterError,
     VIRTUAL_DENIED_EXACT_NAMES_CI, VIRTUAL_DENIED_SUBSTRINGS_CI,
@@ -187,6 +188,65 @@ pub struct PrintJobResult {
     pub document_format: String,
     pub copies: i32,
     pub bytes_sent: usize,
+    /// True if the document travelled to the printer over TLS (`ipps://`).
+    pub encrypted: bool,
+    /// SHA-256 (hex) of the printer's TLS certificate, when `encrypted`.
+    pub printer_cert_sha256: Option<String>,
+    /// True if the kiosk rendered the image to PWG Raster in RAM before sending.
+    pub rendered_raster: bool,
+    /// Whether the rendered raster buffer was OS page-locked (`None` if nothing was rendered).
+    pub raster_pinned: Option<bool>,
+    /// True if the printer answered the `Print-Job`. False: the whole document was sent but
+    /// the printer never replied (some printers print and stay silent).
+    pub printer_confirmed: bool,
+}
+
+/// Time allowed to connect and send one `Print-Job`. Slow inkjets read the document only as
+/// fast as they print. The wait for the printer's reply comes on top (see [`PrintTimeouts`]).
+pub const PRINT_JOB_TIMEOUT: Duration = Duration::from_secs(300);
+/// Time allowed to open an encrypted (TLS) connection to the printer.
+pub const PRINTER_TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Raster settings a printer advertises for `image/pwg-raster`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RasterCaps {
+    pub dpi: u32,
+    pub srgb_8: bool,
+    pub sgray_8: bool,
+    pub page: PageSize,
+}
+
+impl RasterCaps {
+    /// Picks the raster colour format: grey when `monochrome` is asked for (or colour is
+    /// unavailable), otherwise sRGB.
+    pub fn target(&self, monochrome: bool) -> Option<RasterTarget> {
+        let color = if (monochrome && self.sgray_8) || !self.srgb_8 {
+            if self.sgray_8 {
+                RasterColor::Sgray8
+            } else {
+                return None;
+            }
+        } else {
+            RasterColor::Srgb8
+        };
+        Some(RasterTarget {
+            dpi: self.dpi,
+            color,
+            page: self.page,
+        })
+    }
+}
+
+/// How to send a document to a probed printer: which encrypted endpoint to use and whether
+/// to render images to PWG Raster first. The default plan (nothing known) sends the document
+/// unchanged over the configured URI, as before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintPlan {
+    /// Encrypted endpoint on the *same host* as the configured URI, taken from
+    /// `printer-uri-supported`: `(https_url, canonical_ipps_uri)`.
+    pub secure_endpoint: Option<(String, String)>,
+    /// Set if the printer accepts `image/pwg-raster` at a usable resolution and colour.
+    pub raster: Option<RasterCaps>,
 }
 
 fn is_allowed_mock_loopback_host(host: &str) -> bool {
@@ -409,6 +469,11 @@ pub fn encode_get_printer_attributes(ipp_uri: &str, request_id: i32) -> Vec<u8> 
         "copies-supported",
         "print-color-mode-supported",
         "sides-supported",
+        // Print plan: encrypted endpoint + in-RAM raster rendering (see `extract_print_plan`).
+        "printer-uri-supported",
+        "pwg-raster-document-resolution-supported",
+        "pwg-raster-document-type-supported",
+        "media-default",
     ];
     for (idx, attr) in requested.iter().enumerate() {
         let name = if idx == 0 { "requested-attributes" } else { "" };
@@ -709,6 +774,80 @@ pub fn extract_capabilities(resp: &IppResponse) -> PrinterCapabilities {
     }
 }
 
+const VAL_TAG_RESOLUTION: u8 = 0x32;
+/// Preferred raster resolution: enough for documents, small enough to render fast.
+const PREFERRED_RASTER_DPI: u32 = 300;
+
+fn host_of(http_url: &str) -> Option<String> {
+    Url::parse(http_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// Picks the advertised square dpi resolution closest to 300 dpi (72..=600 only).
+fn pick_raster_dpi(resp: &IppResponse) -> Option<u32> {
+    let values = resp.attributes.get("pwg-raster-document-resolution-supported")?;
+    values
+        .iter()
+        .filter_map(|v| match v {
+            IppValue::Other(VAL_TAG_RESOLUTION, b) if b.len() == 9 => {
+                let x = i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                let y = i32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                let units = b[8]; // 3 = dots per inch
+                (units == 3 && x == y && (72..=600).contains(&x)).then_some(x as u32)
+            }
+            _ => None,
+        })
+        .min_by_key(|dpi| dpi.abs_diff(PREFERRED_RASTER_DPI))
+}
+
+/// Derives a [`PrintPlan`] from a `Get-Printer-Attributes` response for `printer_uri`.
+///
+/// - `secure_endpoint`: the first advertised `ipps://` URI whose host equals the configured
+///   host and that passes the same allowlist rules (a printer cannot redirect us elsewhere).
+/// - `raster`: set if `image/pwg-raster` is supported with a usable dpi and `srgb_8`/`sgray_8`.
+pub fn extract_print_plan(resp: &IppResponse, printer_uri: &str, allow_local_mock: bool) -> PrintPlan {
+    let configured_host = resolve_ipp_http_url(printer_uri, allow_local_mock)
+        .ok()
+        .and_then(|(http_url, _)| host_of(&http_url));
+
+    let secure_endpoint = configured_host.and_then(|host| {
+        string_list_attr(resp, "printer-uri-supported")
+            .into_iter()
+            .filter(|uri| uri.to_ascii_lowercase().starts_with("ipps://"))
+            .find_map(|uri| {
+                let (http_url, canonical) = resolve_ipp_http_url(&uri, allow_local_mock).ok()?;
+                (host_of(&http_url)? == host).then_some((http_url, canonical))
+            })
+    });
+
+    let supports_pwg = string_list_attr(resp, "document-format-supported")
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case("image/pwg-raster"));
+    let types = string_list_attr(resp, "pwg-raster-document-type-supported");
+    let has_type = |t: &str| types.iter().any(|v| v.eq_ignore_ascii_case(t));
+    let raster = if supports_pwg {
+        pick_raster_dpi(resp).and_then(|dpi| {
+            let (srgb_8, sgray_8) = (has_type("srgb_8"), has_type("sgray_8"));
+            (srgb_8 || sgray_8).then(|| RasterCaps {
+                dpi,
+                srgb_8,
+                sgray_8,
+                page: first_string_attr(resp, "media-default")
+                    .map(|m| PageSize::from_media_keyword(&m))
+                    .unwrap_or(PageSize::A4),
+            })
+        })
+    } else {
+        None
+    };
+
+    PrintPlan {
+        secure_endpoint,
+        raster,
+    }
+}
+
 fn extract_status_message(resp: &IppResponse) -> Option<String> {
     first_string_attr(resp, "status-message")
 }
@@ -729,30 +868,56 @@ fn validate_probed_printer_metadata(resp: &IppResponse) -> Result<(), IppError> 
 /// internal client with redirects disabled (`Policy::none()`) so a malicious 3xx cannot
 /// bounce requests to a forbidden host or virtual sink.
 pub async fn probe_printer_capabilities(
-    _http: &reqwest::Client,
+    http: &reqwest::Client,
     printer_uri: &str,
     allow_local_mock_ipp: bool,
 ) -> Result<(PrinterInfo, PrinterCapabilities), IppError> {
+    probe_printer_full(http, printer_uri, allow_local_mock_ipp)
+        .await
+        .map(|(info, caps, _)| (info, caps))
+}
+
+/// Probes the printer like [`probe_printer`] and also returns the [`PrintPlan`]
+/// (encrypted endpoint, in-RAM raster rendering) derived from the same single request.
+pub async fn probe_printer_with_plan(
+    http: &reqwest::Client,
+    printer_uri: &str,
+    allow_local_mock_ipp: bool,
+) -> Result<(PrinterInfo, PrintPlan), IppError> {
+    probe_printer_full(http, printer_uri, allow_local_mock_ipp)
+        .await
+        .map(|(info, _, plan)| (info, plan))
+}
+
+async fn probe_printer_full(
+    _http: &reqwest::Client,
+    printer_uri: &str,
+    allow_local_mock_ipp: bool,
+) -> Result<(PrinterInfo, PrinterCapabilities, PrintPlan), IppError> {
     let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
     let request_body = encode_get_printer_attributes(&canonical_ipp_uri, 1);
-    let ipp_http = get_ipp_client()?;
 
-    let resp = ipp_http
-        .post(&http_url)
-        .header("Content-Type", "application/ipp")
-        .timeout(Duration::from_secs(5))
-        .body(request_body)
-        .send()
-        .await?;
+    let resp_bytes: Vec<u8> = if cfg!(windows) && http_url.starts_with("https://") {
+        // ipps:// probes use the same OS TLS stack as printing (printers' old TLS suites).
+        probe_over_tls(&http_url, &request_body).await?
+    } else {
+        let ipp_http = get_ipp_client()?;
+        let resp = ipp_http
+            .post(&http_url)
+            .header("Content-Type", "application/ipp")
+            .timeout(Duration::from_secs(5))
+            .body(request_body)
+            .send()
+            .await?;
 
-    if !resp.status().is_success() {
-        return Err(IppError::Protocol(format!(
-            "IPP Get-Printer-Attributes HTTP status {}",
-            resp.status()
-        )));
-    }
-
-    let resp_bytes = resp.bytes().await?;
+        if !resp.status().is_success() {
+            return Err(IppError::Protocol(format!(
+                "IPP Get-Printer-Attributes HTTP status {}",
+                resp.status()
+            )));
+        }
+        resp.bytes().await?.to_vec()
+    };
     let ipp_resp = parse_ipp_response(&resp_bytes)?;
 
     if ipp_resp.status_code > 0x00FF {
@@ -773,6 +938,7 @@ pub async fn probe_printer_capabilities(
     let supported_formats = string_list_attr(&ipp_resp, "document-format-supported");
     let class = classify_printer(&ipp_resp);
     let capabilities = extract_capabilities(&ipp_resp);
+    let plan = extract_print_plan(&ipp_resp, printer_uri, allow_local_mock_ipp);
 
     let info = PrinterInfo {
         name,
@@ -782,7 +948,7 @@ pub async fn probe_printer_capabilities(
         supported_formats,
     };
 
-    Ok((info, capabilities))
+    Ok((info, capabilities, plan))
 }
 
 /// Probes an IPP port 631 printer via `Get-Printer-Attributes` (5-second timeout).
@@ -868,12 +1034,14 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, IppError> {
     }
 }
 
-async fn send_ipp_print_job_http_direct(
-    http_url: &str,
-    ipp_header: &[u8],
-    doc_bytes: &[u8],
-    timeout_dur: Duration,
-) -> Result<Vec<u8>, IppError> {
+/// Parsed connection details for one IPP-over-HTTP POST.
+struct IppRequestTarget {
+    connect_host: String,
+    port: u16,
+    head: Zeroizing<String>,
+}
+
+fn build_ipp_request_target(http_url: &str, total_len: usize) -> Result<IppRequestTarget, IppError> {
     let parsed = Url::parse(http_url).map_err(|e| IppError::InvalidUri {
         uri: http_url.to_string(),
         reason: e.to_string(),
@@ -882,209 +1050,507 @@ async fn send_ipp_print_job_http_direct(
         uri: http_url.to_string(),
         reason: "missing host".to_string(),
     })?;
-    let connect_host = host.trim_start_matches('[').trim_end_matches(']');
+    let connect_host = host.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = parsed.port_or_known_default().unwrap_or(631);
     let path_and_query = match parsed.query() {
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
-    let host_header = if port == 80 {
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let host_header = if port == default_port {
         host.to_string()
     } else {
         format!("{host}:{port}")
     };
-    let total_len = ipp_header.len() + doc_bytes.len();
-    let req_head = Zeroizing::new(format!(
+    // Title-Case header names: some printer firmware ignores lowercase ones.
+    let head = Zeroizing::new(format!(
         "POST {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Content-Type: application/ipp\r\n\
          Content-Length: {total_len}\r\n\
          Connection: close\r\n\r\n"
     ));
+    Ok(IppRequestTarget {
+        connect_host,
+        port,
+        head,
+    })
+}
 
-    tokio::time::timeout(timeout_dur, async move {
-        let mut stream = TcpStream::connect((connect_host, port))
-            .await
-            .map_err(|e| IppError::Protocol(format!("IPP TCP connect failed: {e}")))?;
+/// How long the kiosk waits for the printer's reply once the whole document has been sent.
+///
+/// Some printers (seen live on an HP Ink Tank Wireless 410) print the page but never send
+/// the `Print-Job` reply. After `reply_wait` the kiosk half-closes its side ("no more data"),
+/// waits `reply_wait_after_close` more, and then finishes without a reply, reporting
+/// `printer_confirmed = false` instead of hanging on "Printing". A printer that closes the
+/// connection without a reply after receiving the whole job is treated the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintTimeouts {
+    /// Upper bound for connecting and sending the whole job. The reply waits below start
+    /// once sending is done, so the longest possible job is `total + reply_wait +
+    /// reply_wait_after_close`.
+    pub total: Duration,
+    /// Wait for a reply after the document is fully sent, before half-closing.
+    pub reply_wait: Duration,
+    /// Further wait for a reply after half-closing.
+    pub reply_wait_after_close: Duration,
+}
 
-        stream
-            .write_all(req_head.as_bytes())
-            .await
-            .map_err(|e| IppError::Protocol(format!("IPP HTTP head write failed: {e}")))?;
-        stream
-            .write_all(ipp_header)
-            .await
-            .map_err(|e| IppError::Protocol(format!("IPP header write failed: {e}")))?;
-        // Stream plaintext directly from the memory-locked buffer with no heap copy.
-        stream
-            .write_all(doc_bytes)
-            .await
-            .map_err(|e| IppError::Protocol(format!("IPP document write failed: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| IppError::Protocol(format!("IPP flush failed: {e}")))?;
-
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let (status_code, headers, body_start) = loop {
-            let header_end = loop {
-                if let Some(pos) = find_header_end(&raw) {
-                    break pos;
-                }
-                if raw.len() >= MAX_IPP_HTTP_HEADER_BYTES {
-                    return Err(IppError::Protocol(
-                        "IPP HTTP response headers exceed 64 KiB limit".to_string(),
-                    ));
-                }
-                let n = stream
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|e| IppError::Protocol(format!("IPP response read failed: {e}")))?;
-                if n == 0 {
-                    return Err(IppError::Protocol(
-                        "unexpected EOF reading IPP HTTP response headers".to_string(),
-                    ));
-                }
-                raw.extend_from_slice(&chunk[..n]);
-            };
-
-            let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-            let status_code = parse_http_status_code(&headers_str)?;
-            if (100..200).contains(&status_code) {
-                raw.drain(..header_end);
-                continue;
-            }
-            break (status_code, headers_str, header_end);
-        };
-
-        if !(200..300).contains(&status_code) {
-            return Err(IppError::Protocol(format!(
-                "IPP Print-Job HTTP status {status_code}"
-            )));
+impl Default for PrintTimeouts {
+    fn default() -> Self {
+        Self {
+            total: PRINT_JOB_TIMEOUT,
+            reply_wait: Duration::from_secs(30),
+            reply_wait_after_close: Duration::from_secs(15),
         }
+    }
+}
 
-        let is_chunked = parse_http_header_value(&headers, "transfer-encoding")
-            .map(|v| v.to_ascii_lowercase().contains("chunked"))
-            .unwrap_or(false);
-        let content_length = parse_http_header_value(&headers, "content-length")
-            .map(|v| {
-                v.parse::<usize>().map_err(|_| {
-                    IppError::Protocol(format!("invalid IPP Content-Length header '{v}'"))
-                })
-            })
-            .transpose()?;
+/// Writes one IPP request (HTTP head, IPP header, document) to `stream`.
+/// The document is written straight from the caller's (locked) slice.
+async fn write_ipp_request<S>(
+    stream: &mut S,
+    req_head: &[u8],
+    ipp_header: &[u8],
+    doc_bytes: &[u8],
+) -> Result<(), IppError>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    stream
+        .write_all(req_head)
+        .await
+        .map_err(|e| IppError::Protocol(format!("IPP HTTP head write failed: {e}")))?;
+    stream
+        .write_all(ipp_header)
+        .await
+        .map_err(|e| IppError::Protocol(format!("IPP header write failed: {e}")))?;
+    // Stream plaintext directly from the memory-locked buffer with no heap copy.
+    stream
+        .write_all(doc_bytes)
+        .await
+        .map_err(|e| IppError::Protocol(format!("IPP document write failed: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| IppError::Protocol(format!("IPP flush failed: {e}")))
+}
 
-        if let Some(len) = content_length {
-            if len > MAX_IPP_HTTP_BODY_BYTES {
-                return Err(IppError::Protocol(
-                    "IPP HTTP response body exceeds 1 MiB limit".to_string(),
-                ));
+/// A printer connection whose write side can be closed ("no more data") while the reply can
+/// still be read.
+trait HalfClose: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    async fn half_close(&mut self) -> std::io::Result<()>;
+}
+
+impl HalfClose for TcpStream {
+    async fn half_close(&mut self) -> std::io::Result<()> {
+        // TCP FIN on the write side only; reading stays possible.
+        AsyncWriteExt::shutdown(self).await
+    }
+}
+
+#[cfg(windows)]
+impl HalfClose for tokio_native_tls::TlsStream<TcpStream> {
+    async fn half_close(&mut self) -> std::io::Result<()> {
+        // Not `AsyncWriteExt::shutdown`: that sends TLS close_notify, after which SChannel
+        // reports EOF on every read, so a late reply could never be read. Close only the TCP
+        // write side underneath the TLS session instead.
+        let tcp: &mut TcpStream = self.get_mut().get_mut().get_mut();
+        AsyncWriteExt::shutdown(tcp).await
+    }
+}
+
+/// Reads one HTTP response carrying an IPP body, appending everything received to `raw`.
+/// Returns `Ok(None)` if the printer closed the connection cleanly before sending any byte
+/// of a reply.
+///
+/// All progress lives in `raw`, so this future can be cancelled by a timeout and called
+/// again without losing bytes (`AsyncRead::read` is cancel-safe).
+async fn read_ipp_response<S>(
+    stream: &mut S,
+    raw: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, IppError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0u8; 4096];
+    let (status_code, headers, body_start) = loop {
+        let header_end = loop {
+            if let Some(pos) = find_header_end(raw) {
+                break pos;
             }
-            let target_len = body_start + len;
-            while raw.len() < target_len {
-                let n = stream
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|e| IppError::Protocol(format!("IPP body read failed: {e}")))?;
-                if n == 0 {
-                    return Err(IppError::Protocol(
-                        "unexpected EOF reading IPP HTTP response body".to_string(),
-                    ));
-                }
-                raw.extend_from_slice(&chunk[..n]);
-            }
-            return Ok(raw[body_start..target_len].to_vec());
-        }
-
-        loop {
-            let body_len = raw.len().saturating_sub(body_start);
-            if body_len > MAX_IPP_HTTP_BODY_BYTES {
+            if raw.len() >= MAX_IPP_HTTP_HEADER_BYTES {
                 return Err(IppError::Protocol(
-                    "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+                    "IPP HTTP response headers exceed 64 KiB limit".to_string(),
                 ));
             }
             let n = stream
                 .read(&mut chunk)
                 .await
+                .map_err(|e| IppError::Protocol(format!("IPP response read failed: {e}")))?;
+            if n == 0 {
+                if raw.is_empty() {
+                    return Ok(None);
+                }
+                return Err(IppError::Protocol(
+                    "unexpected EOF reading IPP HTTP response headers".to_string(),
+                ));
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        };
+
+        let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let status_code = parse_http_status_code(&headers_str)?;
+        if (100..200).contains(&status_code) {
+            raw.drain(..header_end);
+            continue;
+        }
+        break (status_code, headers_str, header_end);
+    };
+
+    if !(200..300).contains(&status_code) {
+        return Err(IppError::Protocol(format!(
+            "IPP Print-Job HTTP status {status_code}"
+        )));
+    }
+
+    let is_chunked = parse_http_header_value(&headers, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let content_length = parse_http_header_value(&headers, "content-length")
+        .map(|v| {
+            v.parse::<usize>().map_err(|_| {
+                IppError::Protocol(format!("invalid IPP Content-Length header '{v}'"))
+            })
+        })
+        .transpose()?;
+
+    if let Some(len) = content_length {
+        if len > MAX_IPP_HTTP_BODY_BYTES {
+            return Err(IppError::Protocol(
+                "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        let target_len = body_start + len;
+        while raw.len() < target_len {
+            let n = stream
+                .read(&mut chunk)
+                .await
                 .map_err(|e| IppError::Protocol(format!("IPP body read failed: {e}")))?;
             if n == 0 {
-                break;
+                return Err(IppError::Protocol(
+                    "unexpected EOF reading IPP HTTP response body".to_string(),
+                ));
             }
             raw.extend_from_slice(&chunk[..n]);
         }
+        return Ok(Some(raw[body_start..target_len].to_vec()));
+    }
 
-        let body_slice = &raw[body_start..];
-        if is_chunked {
-            decode_chunked_body(body_slice)
-        } else {
-            Ok(body_slice.to_vec())
+    loop {
+        let body = &raw[body_start..];
+        if body.len() > MAX_IPP_HTTP_BODY_BYTES {
+            return Err(IppError::Protocol(
+                "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+            ));
         }
-    })
+        // A complete chunked body ends with the zero-length chunk; stop there instead of
+        // waiting for EOF (TLS peers may close without a clean shutdown).
+        if is_chunked && (body.ends_with(b"\r\n0\r\n\r\n") || body == b"0\r\n\r\n") {
+            break;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP body read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_slice = &raw[body_start..];
+    if is_chunked {
+        decode_chunked_body(body_slice).map(Some)
+    } else {
+        Ok(Some(body_slice.to_vec()))
+    }
+}
+
+/// Sends a request and waits for the reply. Sending must finish by `deadline`.
+///
+/// With `reply_waits = Some((wait, after_close))` (print jobs) a missing reply is tolerated
+/// once the whole request was sent: if the printer closes without replying, or after `wait`
+/// the write side is half-closed and nothing at all has arrived `after_close` later,
+/// `Ok(None)` is returned (document sent, unconfirmed). These waits start when sending ends,
+/// so a slow send that finishes just before `deadline` still gets them.
+/// With `None` (probes), the reply is required and must arrive by `deadline`.
+async fn ipp_exchange<S: HalfClose>(
+    stream: &mut S,
+    req_head: &[u8],
+    ipp_header: &[u8],
+    doc_bytes: &[u8],
+    deadline: tokio::time::Instant,
+    reply_waits: Option<(Duration, Duration)>,
+) -> Result<Option<Vec<u8>>, IppError> {
+    tokio::time::timeout_at(
+        deadline,
+        write_ipp_request(stream, req_head, ipp_header, doc_bytes),
+    )
     .await
-    .map_err(|_| IppError::Protocol("IPP Print-Job timed out".to_string()))?
+    .map_err(|_| IppError::Protocol("IPP request timed out while sending".to_string()))??;
+    let mut raw = Vec::new();
+
+    let Some((wait, after_close)) = reply_waits else {
+        return match tokio::time::timeout_at(deadline, read_ipp_response(stream, &mut raw)).await
+        {
+            Ok(Ok(Some(body))) => Ok(Some(body)),
+            Ok(Ok(None)) => Err(IppError::Protocol(
+                "printer closed the connection without replying".to_string(),
+            )),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(IppError::Protocol(
+                "IPP request timed out waiting for the reply".to_string(),
+            )),
+        };
+    };
+
+    if let Ok(result) = tokio::time::timeout(wait, read_ipp_response(stream, &mut raw)).await {
+        return result;
+    }
+    // No complete reply yet: tell the printer the request is over (some wait for EOF).
+    let _ = stream.half_close().await;
+    match tokio::time::timeout(after_close, read_ipp_response(stream, &mut raw)).await {
+        Ok(Ok(reply)) => Ok(reply),
+        // The printer reset or dropped the connection after we half-closed, without a byte
+        // of reply: same as no reply.
+        Ok(Err(_)) | Err(_) if raw.is_empty() => Ok(None),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(IppError::Protocol(
+            "printer started a reply but did not finish it".to_string(),
+        )),
+    }
+}
+
+async fn send_ipp_print_job_http_direct(
+    http_url: &str,
+    ipp_header: &[u8],
+    doc_bytes: &[u8],
+    timeouts: PrintTimeouts,
+) -> Result<Option<Vec<u8>>, IppError> {
+    let target = build_ipp_request_target(http_url, ipp_header.len() + doc_bytes.len())?;
+    let deadline = tokio::time::Instant::now() + timeouts.total;
+    let mut stream = tokio::time::timeout_at(
+        deadline,
+        TcpStream::connect((target.connect_host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|_| IppError::Protocol("IPP TCP connect timed out".to_string()))?
+    .map_err(|e| IppError::Protocol(format!("IPP TCP connect failed: {e}")))?;
+    ipp_exchange(
+        &mut stream,
+        target.head.as_bytes(),
+        ipp_header,
+        doc_bytes,
+        deadline,
+        Some((timeouts.reply_wait, timeouts.reply_wait_after_close)),
+    )
+    .await
+}
+
+/// Opens a TLS connection to a printer using the OS TLS stack (Windows SChannel).
+///
+/// Printers ship self-signed certificates, so the certificate is not checked against a CA:
+/// this protects the document from passive eavesdropping on the network, not from an active
+/// attacker impersonating the printer. The certificate's SHA-256 is returned for display.
+#[cfg(windows)]
+async fn connect_printer_tls(
+    connect_host: &str,
+    port: u16,
+) -> Result<(tokio_native_tls::TlsStream<TcpStream>, Option<String>), IppError> {
+    use sha2::{Digest, Sha256};
+
+    let attempt = async {
+        let tcp = TcpStream::connect((connect_host, port))
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP TLS TCP connect failed: {e}")))?;
+        let connector = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+            .build()
+            .map_err(|e| IppError::Protocol(format!("IPP TLS setup failed: {e}")))?;
+        let tls = tokio_native_tls::TlsConnector::from(connector)
+            .connect(connect_host, tcp)
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP TLS handshake failed: {e}")))?;
+        let fingerprint = tls
+            .get_ref()
+            .peer_certificate()
+            .ok()
+            .flatten()
+            .and_then(|cert| cert.to_der().ok())
+            .map(|der| hex::encode(Sha256::digest(&der)));
+        Ok((tls, fingerprint))
+    };
+    tokio::time::timeout(PRINTER_TLS_CONNECT_TIMEOUT, attempt)
+        .await
+        .map_err(|_| IppError::Protocol("IPP TLS connect timed out".to_string()))?
 }
 
 /// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`
-/// and optional `print-color-mode` / `sides` attributes.
-///
-/// For `ipp://` / `http://`, writes the IPP header and document bytes directly from
-/// `LockedBuffer` over TCP HTTP/1.1 without copying plaintext onto the heap or following
-/// redirects. For `ipps://` / `https://`, uses an internal no-redirect `reqwest` client
-/// (`reqwest::Body` takes ownership of the assembled `Vec<u8>` because `Cargo.toml` does not
-/// enable `reqwest/stream` or depend directly on `bytes`).
+/// and optional `print-color-mode` / `sides` attributes, sending the document unchanged over
+/// the configured URI. See [`print_locked_buffer_with_plan`] for encryption and rendering.
 pub async fn print_locked_buffer_with_options(
-    _http: &reqwest::Client,
+    http: &reqwest::Client,
     printer_uri: &str,
     buf: &LockedBuffer,
     allow_local_mock_ipp: bool,
     options: PrintOptions,
 ) -> Result<PrintJobResult, IppError> {
-    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
-    let document_format = detect_document_format(buf.as_slice());
-    let mut header = Zeroizing::new(encode_print_job_header_with_options(
-        &canonical_ipp_uri,
-        2,
-        document_format,
+    print_locked_buffer_with_plan(
+        http,
+        printer_uri,
+        buf,
+        allow_local_mock_ipp,
         options,
-    ));
-    let bytes_sent = header.len() + buf.len();
+        &PrintPlan::default(),
+    )
+    .await
+}
 
-    let resp_bytes = if http_url.starts_with("http://") {
-        let result = send_ipp_print_job_http_direct(
-            &http_url,
-            &header,
-            buf.as_slice(),
-            Duration::from_secs(30),
-        )
-        .await;
-        header.zeroize();
-        result?
-    } else {
-        let mut payload = Zeroizing::new(Vec::with_capacity(bytes_sent));
-        payload.extend_from_slice(&header);
-        header.zeroize();
-        payload.extend_from_slice(buf.as_slice());
+/// Streams a memory-locked plaintext document to the printer following `plan`
+/// (from [`probe_printer_with_plan`]), with default [`PrintTimeouts`].
+///
+/// - **Rendering:** if the document is a JPEG/PNG and the printer accepts PWG Raster, the
+///   image is rendered to a ready-to-print page in locked RAM ([`crate::raster`]) and that is
+///   sent instead, so the printer does not have to decode and scale it. If rendering fails,
+///   the original document is sent as before.
+/// - **Encryption:** an `ipps://` URI, or a plain `ipp://` URI whose printer advertises an
+///   `ipps://` endpoint on the same host, is sent over TLS (Windows). If an *advertised*
+///   endpoint cannot be reached, the kiosk falls back to the configured plain URI before any
+///   document byte is sent, and reports `encrypted = false`. An explicitly configured
+///   `ipps://` URI never falls back.
+/// - **No reply:** if the printer never answers after the whole document was sent, the job
+///   finishes with `printer_confirmed = false` (see [`PrintTimeouts`]).
+/// - Never writes spool or temp files; every plaintext copy lives in a [`LockedBuffer`] that
+///   is zeroized on drop.
+pub async fn print_locked_buffer_with_plan(
+    http: &reqwest::Client,
+    printer_uri: &str,
+    buf: &LockedBuffer,
+    allow_local_mock_ipp: bool,
+    options: PrintOptions,
+    plan: &PrintPlan,
+) -> Result<PrintJobResult, IppError> {
+    print_locked_buffer_with_plan_and_timeouts(
+        http,
+        printer_uri,
+        buf,
+        allow_local_mock_ipp,
+        options,
+        plan,
+        PrintTimeouts::default(),
+    )
+    .await
+}
 
-        let ipp_http = get_ipp_client()?;
-        let body = std::mem::take(&mut *payload);
-        let send_result = ipp_http
-            .post(&http_url)
-            .header("Content-Type", "application/ipp")
-            .timeout(Duration::from_secs(30))
-            .body(body)
-            .send()
-            .await;
-        payload.zeroize();
+/// [`print_locked_buffer_with_plan`] with explicit [`PrintTimeouts`].
+pub async fn print_locked_buffer_with_plan_and_timeouts(
+    _http: &reqwest::Client,
+    printer_uri: &str,
+    buf: &LockedBuffer,
+    allow_local_mock_ipp: bool,
+    options: PrintOptions,
+    plan: &PrintPlan,
+    timeouts: PrintTimeouts,
+) -> Result<PrintJobResult, IppError> {
+    let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
 
-        let resp = send_result?;
-        if !resp.status().is_success() {
-            return Err(IppError::Protocol(format!(
-                "IPP Print-Job HTTP status {}",
-                resp.status()
-            )));
+    // 1. Document: render JPEG/PNG to PWG Raster in RAM when the printer supports it.
+    let rendered = match plan.raster.and_then(|caps| caps.target(options.monochrome)) {
+        Some(target) if raster::is_convertible_image(buf.as_slice()) => {
+            raster::render_image_to_pwg(buf.as_slice(), &target).ok()
         }
-        resp.bytes().await?.to_vec()
+        _ => None,
+    };
+    let (doc, document_format): (&[u8], &str) = match &rendered {
+        Some(r) => (r.as_slice(), "image/pwg-raster"),
+        None => (buf.as_slice(), detect_document_format(buf.as_slice())),
+    };
+    let rendered_raster = rendered.is_some();
+    let raster_pinned = rendered.as_ref().map(raster::RenderedRaster::pinned);
+
+    // 2. Transport: explicit ipps, else an advertised same-host ipps endpoint, else plain.
+    let explicit_tls = http_url.starts_with("https://");
+    let tls_endpoint: Option<(String, String)> = if explicit_tls {
+        Some((http_url.clone(), canonical_ipp_uri.clone()))
+    } else {
+        plan.secure_endpoint.clone()
+    };
+
+    let mut encrypted = false;
+    let mut printer_cert_sha256 = None;
+    // Outer Some = sent over this transport; inner Option = printer reply (None = no reply).
+    let mut outcome: Option<Option<Vec<u8>>> = None;
+    let mut bytes_sent = 0usize;
+
+    if let Some((tls_url, tls_uri)) = tls_endpoint {
+        let mut header = Zeroizing::new(encode_print_job_header_with_options(
+            &tls_uri,
+            2,
+            document_format,
+            options.clone(),
+        ));
+        let target = build_ipp_request_target(&tls_url, header.len() + doc.len())?;
+        match send_over_tls(&target, &header, doc, Some(timeouts)).await {
+            Ok((reply, fingerprint)) => {
+                encrypted = true;
+                printer_cert_sha256 = fingerprint;
+                bytes_sent = header.len() + doc.len();
+                outcome = Some(reply);
+            }
+            // Fallback only for an advertised endpoint, and only if nothing was sent yet.
+            Err(TlsSendError::NotConnected(_)) if !explicit_tls => {}
+            Err(TlsSendError::NotConnected(e)) | Err(TlsSendError::Exchange(e)) => {
+                header.zeroize();
+                return Err(e);
+            }
+        }
+        header.zeroize();
+    }
+
+    let reply = match outcome {
+        Some(reply) => reply,
+        None => {
+            let mut header = Zeroizing::new(encode_print_job_header_with_options(
+                &canonical_ipp_uri,
+                2,
+                document_format,
+                options,
+            ));
+            bytes_sent = header.len() + doc.len();
+            let result = send_ipp_print_job_http_direct(&http_url, &header, doc, timeouts).await;
+            header.zeroize();
+            result?
+        }
+    };
+    drop(rendered); // zeroizes the rendered raster now
+
+    let Some(resp_bytes) = reply else {
+        // Whole document sent, printer never replied: honest "sent, not confirmed".
+        return Ok(PrintJobResult {
+            status_code: 0,
+            job_id: None,
+            document_format: document_format.to_string(),
+            copies: HARDCODED_COPIES,
+            bytes_sent,
+            encrypted,
+            printer_cert_sha256,
+            rendered_raster,
+            raster_pinned,
+            printer_confirmed: false,
+        });
     };
 
     let ipp_resp = parse_ipp_response(&resp_bytes)?;
@@ -1109,7 +1575,77 @@ pub async fn print_locked_buffer_with_options(
         document_format: document_format.to_string(),
         copies: HARDCODED_COPIES,
         bytes_sent,
+        encrypted,
+        printer_cert_sha256,
+        rendered_raster,
+        raster_pinned,
+        printer_confirmed: true,
     })
+}
+
+/// Sends a `Get-Printer-Attributes` request over TLS (Windows) with a 5-second budget.
+async fn probe_over_tls(http_url: &str, request_body: &[u8]) -> Result<Vec<u8>, IppError> {
+    let target = build_ipp_request_target(http_url, request_body.len())?;
+    let attempt = async {
+        match send_over_tls(&target, request_body, &[], None).await {
+            Ok((Some(body), _)) => Ok(body),
+            Ok((None, _)) => Err(IppError::Protocol("printer did not reply".to_string())),
+            Err(TlsSendError::NotConnected(e)) | Err(TlsSendError::Exchange(e)) => Err(e),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), attempt)
+        .await
+        .map_err(|_| IppError::Protocol("IPP Get-Printer-Attributes timed out".to_string()))?
+}
+
+/// Outcome of a TLS print attempt: whether it failed before or after connecting.
+enum TlsSendError {
+    /// No TLS connection was established; no document byte left the kiosk.
+    NotConnected(IppError),
+    /// Connected; the exchange failed (bytes may have been sent). Only built by the
+    /// Windows TLS code.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Exchange(IppError),
+}
+
+/// Sends one request over TLS. `timeouts = None` requires a reply (probes).
+#[cfg(windows)]
+async fn send_over_tls(
+    target: &IppRequestTarget,
+    ipp_header: &[u8],
+    doc: &[u8],
+    timeouts: Option<PrintTimeouts>,
+) -> Result<(Option<Vec<u8>>, Option<String>), TlsSendError> {
+    let (mut stream, fingerprint) = connect_printer_tls(&target.connect_host, target.port)
+        .await
+        .map_err(TlsSendError::NotConnected)?;
+    let total = timeouts.map(|t| t.total).unwrap_or(PRINT_JOB_TIMEOUT);
+    let reply_waits = timeouts.map(|t| (t.reply_wait, t.reply_wait_after_close));
+    let reply = ipp_exchange(
+        &mut stream,
+        target.head.as_bytes(),
+        ipp_header,
+        doc,
+        tokio::time::Instant::now() + total,
+        reply_waits,
+    )
+    .await
+    .map_err(TlsSendError::Exchange)?;
+    Ok((reply, fingerprint))
+}
+
+/// The kiosk ships for Windows; other builds have no printer TLS stack (rustls refuses the
+/// TLS 1.2 RSA/CBC suites most printers offer), so TLS is reported as unavailable.
+#[cfg(not(windows))]
+async fn send_over_tls(
+    _target: &IppRequestTarget,
+    _ipp_header: &[u8],
+    _doc: &[u8],
+    _timeouts: Option<PrintTimeouts>,
+) -> Result<(Option<Vec<u8>>, Option<String>), TlsSendError> {
+    Err(TlsSendError::NotConnected(IppError::Protocol(
+        "encrypted printer connections (ipps://) need the Windows build".to_string(),
+    )))
 }
 
 /// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`.
