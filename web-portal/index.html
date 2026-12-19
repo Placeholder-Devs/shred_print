@@ -21,7 +21,7 @@
 
   <header class="site-header">
     <div class="wrap site-header__inner">
-      <a class="brand" href="#/home"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <a class="brand" href="#/home"><svg class="brand__mark" viewBox="0 0 100 100" aria-hidden="true" focusable="false"><rect width="100" height="48" rx="8.33" fill="#141619"/><rect y="25.26" width="100" height="9" fill="#C8106E"/><path fill="#141619" d="M0 56h14v44H0zM21.5 56h14v44h-14zM43 56h14v44H43zM64.5 56h14v44h-14zM86 56h14v44H86z"/></svg>Shred Print</a>
       <nav aria-label="Main">
         <ul class="nav">
           <li><a href="#/home" data-nav="home">How it works</a></li>
@@ -54,6 +54,8 @@
     <!-- ============================================================ Home -->
     <section id="view-home" class="view" data-view="home">
       <section class="hero" aria-labelledby="hero-title">
+        <div class="hero__text">
+        <p class="eyebrow">One-time private printing</p>
         <h1 id="hero-title" tabindex="-1">Print once. Then it’s gone.</h1>
         <p class="lead">Shred Print lets you print a private document at any print shop without leaving a
           copy behind: not on the shop’s computer, not in the cloud. Afterwards you get a signed receipt
@@ -70,27 +72,41 @@
           <a class="btn btn--ghost btn--large" href="#/kiosk">Get the kiosk for your shop</a>
           <a class="btn btn--ghost btn--large" href="#/receipts">Check a deletion receipt</a>
         </div>
+        </div>
+        <div class="hero__art">
+          <img class="hero__logo" src="logo.svg" width="132" height="132" alt="">
+          <ul class="chips" aria-label="In short">
+            <li class="chip">Encrypted on your phone</li>
+            <li class="chip">One copy only</li>
+            <li class="chip">Wiped to zeros</li>
+            <li class="chip chip--ok">Signed receipt</li>
+          </ul>
+        </div>
       </section>
 
       <section aria-labelledby="how-title">
-        <h2 id="how-title">How Shred Print works</h2>
+        <h2 id="how-title" class="section-title">How Shred Print works</h2>
         <ol class="steps">
           <li>
+            <span class="chip chip--quiet">On your phone</span>
             <h3>Your phone encrypts it</h3>
             <p>The app locks your document with a fresh key before it leaves the phone. Only the scrambled
               copy is uploaded; the key stays with you.</p>
           </li>
           <li>
+            <span class="chip chip--quiet">At the print shop</span>
             <h3>The kiosk prints from memory</h3>
             <p>At the shop you give a pickup code and tap “Approve 1 Print”. Your phone sends the key sealed so
               that only that kiosk can open it. The kiosk decrypts and prints one copy in locked memory, then wipes it to zeros.</p>
           </li>
           <li>
+            <span class="chip chip--quiet">In the cloud</span>
             <h3>AWS shreds the cloud copy</h3>
             <p>As soon as it is printed, denied or expired, the encrypted copy is deleted and the print
               permission is revoked. A pickup code never works twice.</p>
           </li>
           <li>
+            <span class="chip chip--quiet">Afterwards</span>
             <h3>You get a signed receipt</h3>
             <p>A receipt signed by AWS KMS proves the deletion. It keeps what AWS proved apart from what
               the kiosk reported, so it never claims more than is true.</p>
@@ -173,6 +189,7 @@
 
     <!-- ============================================================ My receipts -->
     <section id="view-receipts" class="view" data-view="receipts" hidden>
+      <p class="eyebrow">For customers</p>
       <h1 tabindex="-1">Deletion receipts</h1>
       <p class="lead">Check the signed receipt that proves your document was shredded after printing.
         Only the person who sent the print job can see its receipt.</p>
@@ -205,6 +222,7 @@
 
     <!-- ============================================================ My shop -->
     <section id="view-shop" class="view" data-view="shop" hidden>
+      <p class="eyebrow">For print shops</p>
       <h1 tabindex="-1">Your print shop</h1>
       <p class="lead">Register where your shop is, then sign in on your kiosk with the same account.
         Customers' phones use it to check they are at the right shop before they approve a print.</p>
@@ -278,18 +296,26 @@
 
     <!-- ============================================================ Kiosk -->
     <section id="view-kiosk" class="view" data-view="kiosk" hidden>
+      <p class="eyebrow">For print shops</p>
       <h1 tabindex="-1">Shred Print kiosk for print shops</h1>
       <p class="lead">The kiosk is a small Windows app for the print-shop computer. A customer reads out a
         pickup code from their phone; the kiosk prints that one document straight from locked memory,
         then wipes it. The document is never saved to the shop's disk.</p>
 
-      <section class="card" aria-labelledby="dl-title">
-        <h2 id="dl-title">Download</h2>
-        <p class="muted">Windows 64-bit app.</p>
-        <p>
-          <a id="download-btn" class="btn btn--primary btn--large" href="#/kiosk" aria-disabled="true">Download coming soon</a>
-        </p>
-        <p id="download-note" class="muted small">The download link is not published yet. Check back soon.</p>
+      <section class="card download" aria-labelledby="dl-title">
+        <div class="download__info">
+          <h2 id="dl-title">Download</h2>
+          <ul class="chips">
+            <li class="chip">Windows 64-bit app</li>
+            <li class="chip">Windows 10 (2004+) or 11</li>
+          </ul>
+          <p id="download-note" class="muted small">The download link is not published yet. Check back soon.</p>
+        </div>
+        <div class="download__action">
+          <p>
+            <a id="download-btn" class="btn btn--primary btn--large" href="#/kiosk" aria-disabled="true">Download coming soon</a>
+          </p>
+        </div>
       </section>
 
       <div class="two-col">
@@ -329,15 +355,24 @@
 
     <!-- ============================================================ Phone app -->
     <section id="view-app" class="view" data-view="app" hidden>
+      <p class="eyebrow">For customers</p>
       <h1 tabindex="-1">Shred Print phone app (Android)</h1>
       <p class="lead">The app encrypts your document on the phone, gives you a pickup code for the shop,
         and asks you to approve exactly one print. Afterwards it shows the signed deletion receipt.</p>
 
-      <section class="card" aria-labelledby="apk-title">
-        <h2 id="apk-title">Download</h2>
-        <p class="muted">Android 8.0 or newer. Not from the Play Store. Installed an older test version? Uninstall it first.</p>
-        <p><a id="apk-btn" class="btn btn--primary btn--large" href="downloads/shred-print-vault.apk" download>Download for Android (APK)</a></p>
-        <p class="muted small">SHA-256: <code id="apk-sha" class="hash">c26afe8c6561e1a0d97a8738d9d96f660fa4ee8648b58dea7ea680880e84d4ca</code></p>
+      <section class="card download" aria-labelledby="apk-title">
+        <div class="download__info">
+          <h2 id="apk-title">Download</h2>
+          <ul class="chips">
+            <li class="chip">Android 8.0 or newer</li>
+            <li class="chip chip--warn">Test build</li>
+          </ul>
+          <p class="muted">Not from the Play Store. Installed an older test version? Uninstall it first.</p>
+        </div>
+        <div class="download__action">
+          <p><a id="apk-btn" class="btn btn--primary btn--large" href="downloads/shred-print-vault.apk" download>Download for Android (APK)</a></p>
+        </div>
+        <p class="muted small download__hash">SHA-256: <code id="apk-sha" class="hash">c26afe8c6561e1a0d97a8738d9d96f660fa4ee8648b58dea7ea680880e84d4ca</code></p>
       </section>
 
       <div class="two-col">
@@ -362,7 +397,7 @@
   </main>
 
   <footer class="site-footer">
-    <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
+    <div class="wrap"><svg class="site-footer__mark" viewBox="0 0 100 100" aria-hidden="true" focusable="false"><rect width="100" height="48" rx="8.33" fill="#141619"/><rect y="25.26" width="100" height="9" fill="#C8106E"/><path fill="#141619" d="M0 56h14v44H0zM21.5 56h14v44h-14zM43 56h14v44H43zM64.5 56h14v44h-14zM86 56h14v44H86z"/></svg><span>Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</span></div>
   </footer>
 
   <script src="config.js"></script>
