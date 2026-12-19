@@ -24,6 +24,8 @@ PROPS = {
     "CLIENT_ID": "exampleclientid",
     "REGION": "ap-south-1",
     "KIOSK_DOWNLOAD_URL": "",
+    "MAP_STYLE_URL": "https://maps.geo.ap-south-1.amazonaws.com/v2/styles/Standard/descriptor",
+    "MapKeyName": "TestStack-portal-map",
 }
 
 
@@ -85,6 +87,15 @@ class _Amplify:
         return {"job": {"summary": {"status": status}}}
 
 
+class _Location:
+    def __init__(self):
+        self.calls = []
+
+    def describe_key(self, KeyName):
+        self.calls.append(KeyName)
+        return {"Key": "v1.public.example-map-key", "KeyName": KeyName}
+
+
 @pytest.fixture
 def fakes(monkeypatch):
     s3 = _S3(_zip(SITE))
@@ -92,16 +103,25 @@ def fakes(monkeypatch):
     uploads = []
     monkeypatch.setattr(handler, "_s3", lambda: s3)
     monkeypatch.setattr(handler, "_amplify", lambda: amp)
+    geo = _Location()
+    monkeypatch.setattr(handler, "_location", lambda: geo)
     monkeypatch.setattr(handler, "_upload", lambda url, data: uploads.append((url, data)))
     monkeypatch.setattr(handler, "POLL_SEC", 0)
     return s3, amp, uploads
 
 
 def test_hosted_config_uses_live_values_and_real_data():
-    values = _config_values(handler.build_config_js(PROPS))
+    props = {**PROPS, "MAP_API_KEY": "v1.public.example-map-key"}
+    values = _config_values(handler.build_config_js(props))
     assert values["USE_FAKE_DATA"] is False
     for key in handler.CONFIG_KEYS:
-        assert values[key] == PROPS[key]
+        assert values[key] == props[key]
+    assert "MapKeyName" not in values and "AssetBucket" not in values
+
+
+def test_map_style_url_must_be_https():
+    with pytest.raises(ValueError):
+        handler.build_config_js({**PROPS, "MAP_STYLE_URL": "http://maps.example/style"})
 
 
 def test_kiosk_download_url_must_be_https():
@@ -133,7 +153,10 @@ def test_create_uploads_starts_and_waits_until_live(fakes):
     (url, data), = uploads
     assert url == "https://upload.example/presigned"
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        assert _config_values(z.read("config.js").decode())["USE_FAKE_DATA"] is False
+        values = _config_values(z.read("config.js").decode())
+    assert values["USE_FAKE_DATA"] is False
+    assert values["MAP_API_KEY"] == "v1.public.example-map-key", "key read at deploy time"
+    assert "example-map-key" not in json.dumps(result), "key value not returned to CloudFormation"
 
 
 def test_update_redeploys_with_same_physical_id(fakes):
@@ -168,3 +191,8 @@ def test_delete_touches_nothing(fakes):
 def test_upload_refuses_plain_http():
     with pytest.raises(ValueError):
         handler._upload("http://upload.example/presigned", b"zip")
+
+
+def test_no_map_key_name_means_empty_key(fakes, monkeypatch):
+    props = {k: v for k, v in PROPS.items() if k != "MapKeyName"}
+    assert handler._map_api_key(props) == ""

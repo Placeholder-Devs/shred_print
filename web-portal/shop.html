@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Map: MapLibre from this site only; tiles and styles from Amazon Location (*.amazonaws.com).
+       worker-src 'self': the map's web worker is our own file. img-src blob: map sprites. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src https://*.amazonaws.com; worker-src 'self'; child-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <!-- strict-origin: the map key only works from this site, so tile requests must say which
+       site they come from (origin only, never the page path). -->
+  <meta name="referrer" content="strict-origin">
+  <title>Register your shop · Shred Print</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="brand" href="index.html"><span class="brand__mark" aria-hidden="true"></span>Shred Print</a>
+      <nav aria-label="Main">
+        <ul class="nav">
+          <li><a href="index.html">How it works</a></li>
+          <li><a href="audit.html">Deletion audit</a></li>
+          <li><a href="kiosk.html">Kiosk download</a></li>
+          <li><a href="shop.html" aria-current="page">Register your shop</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <div id="fake-banner" class="fake-banner" hidden>
+    <div class="wrap">Fake data mode: nothing is sent to Shred Print. Any 6-digit code confirms a sign-up.</div>
+  </div>
+
+  <main id="main" class="wrap page">
+    <h1>Register your print shop</h1>
+    <p class="lead">Create the account your kiosk signs in with, then tell us where your shop is.
+      Customers' phones use it to check they are at the right shop before they approve a print.</p>
+
+    <!-- 1a. Sign up -->
+    <section id="signup-section" class="card card--narrow" aria-labelledby="signup-title">
+      <h2 id="signup-title">Create a shop account</h2>
+      <form id="signup-form" class="form" novalidate>
+        <label for="su-username">Username</label>
+        <input id="su-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+        <p class="muted small">You will type this on the kiosk. Not your email address.</p>
+        <label for="su-email">Email</label>
+        <input id="su-email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" required>
+        <label for="su-password">Password</label>
+        <input id="su-password" name="password" type="password" autocomplete="new-password" required>
+        <p class="muted small">At least 8 characters, with upper case, lower case and a digit.</p>
+        <p id="signup-error" class="notice notice--error" role="alert" hidden></p>
+        <button id="signup-btn" class="btn btn--primary" type="submit">Create account</button>
+      </form>
+      <p class="muted small">Already have an account? <button id="show-signin" class="btn btn--ghost btn--small" type="button">Sign in</button></p>
+    </section>
+
+    <!-- 1b. Confirm the email code -->
+    <section id="confirm-section" class="card card--narrow" aria-labelledby="confirm-title" hidden>
+      <h2 id="confirm-title">Check your email</h2>
+      <p id="confirm-hint" class="muted">We sent a 6-digit code to your email.</p>
+      <form id="confirm-form" class="form" novalidate>
+        <label for="code">Code</label>
+        <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+        <p id="confirm-error" class="notice notice--error" role="alert" hidden></p>
+        <p id="confirm-info" class="notice notice--info" role="status" hidden></p>
+        <button id="confirm-btn" class="btn btn--primary" type="submit">Confirm and continue</button>
+      </form>
+      <button id="resend-btn" class="btn btn--ghost btn--small" type="button">Send a new code</button>
+    </section>
+
+    <!-- 1c. Sign in (coming back to edit) -->
+    <section id="signin-section" class="card card--narrow" aria-labelledby="signin-title" hidden>
+      <h2 id="signin-title">Sign in</h2>
+      <form id="signin-form" class="form" novalidate>
+        <label for="username">Username or email</label>
+        <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <p id="signin-error" class="notice notice--error" role="alert" hidden></p>
+        <button id="signin-btn" class="btn btn--primary" type="submit">Sign in</button>
+      </form>
+      <p class="muted small">New shop? <button id="show-signup" class="btn btn--ghost btn--small" type="button">Create an account</button></p>
+      <p class="muted small">You stay signed in only while this page is open.</p>
+    </section>
+
+    <!-- Signed-in bar -->
+    <div id="user-bar" class="user-bar" hidden>
+      <span>Signed in as <strong id="user-name"></strong></span>
+      <button id="signout-btn" class="btn btn--ghost btn--small" type="button">Sign out</button>
+    </div>
+
+    <p id="page-status" class="notice" role="status" aria-live="polite" hidden></p>
+
+    <!-- 2. Saved shop -->
+    <section id="saved-section" class="card" aria-labelledby="saved-title" hidden>
+      <h2 id="saved-title">Your shop is registered</h2>
+      <dl id="saved-facts" class="facts"></dl>
+      <p class="muted small">Location reported by you (the shop). Shred Print does not check it yet.</p>
+      <div class="actions">
+        <button id="edit-btn" class="btn btn--primary" type="button">Edit shop details</button>
+        <a class="btn btn--ghost" href="kiosk.html">Get the kiosk app</a>
+      </div>
+      <p class="muted small">On the kiosk, sign in with this same account. Its pickups are then matched to this shop.</p>
+    </section>
+
+    <!-- 3. Register / edit -->
+    <section id="form-section" class="card" aria-labelledby="form-title" hidden>
+      <h2 id="form-title">Your shop</h2>
+      <form id="shop-form" class="form" novalidate>
+        <label for="shop-name">Shop name</label>
+        <input id="shop-name" name="shop_name" type="text" maxlength="80" autocomplete="organization" required>
+        <p id="err-shop_name" class="field-error" hidden></p>
+
+        <label for="address">Address</label>
+        <input id="address" name="address" type="text" maxlength="200" autocomplete="street-address" required>
+        <p id="err-address" class="field-error" hidden></p>
+
+        <p class="label">Location</p>
+        <p class="muted small">Drag the pin onto your shop, click the map, use your current location, or type the
+          coordinates. Phones within <strong>200 m</strong> of this point count as "at your shop".</p>
+        <div class="map-tools">
+          <button id="locate-btn" class="btn btn--ghost btn--small" type="button">Use my current location</button>
+          <span id="locate-status" class="muted small" role="status" aria-live="polite"></span>
+        </div>
+        <div id="map" class="shop-map" role="application" aria-label="Map: drag the pin onto your shop"></div>
+        <p id="map-note" class="notice notice--warn" hidden></p>
+
+        <div class="coord-row">
+          <div class="form__field">
+            <label for="lat">Latitude</label>
+            <input id="lat" name="lat" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 12.9756">
+          </div>
+          <div class="form__field">
+            <label for="lng">Longitude</label>
+            <input id="lng" name="lng" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 77.6050">
+          </div>
+        </div>
+        <p class="muted small">Tip: in Google Maps, right-click your shop and click the first line (the coordinates),
+          then paste it into the Latitude box: both boxes are filled.</p>
+        <p id="err-lat" class="field-error" hidden></p>
+        <p id="err-lng" class="field-error" hidden></p>
+
+        <p id="save-error" class="notice notice--error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="save-btn" class="btn btn--primary" type="submit">Save shop</button>
+          <button id="cancel-btn" class="btn btn--ghost" type="button" hidden>Cancel</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">Shred Print · Winter Hacks 2026 · No documents are uploaded or downloaded on this site.</div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="js/auth.js"></script>
+  <script src="js/signup.js"></script>
+  <script src="js/shop-form.js"></script>
+  <script type="module" src="js/shop.js"></script>
+</body>
+</html>

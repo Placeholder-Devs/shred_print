@@ -15,4 +15,9 @@ window.SHRED_PRINT_CONFIG = Object.freeze({
 
   // Kiosk app download link. Adhithya provides it later; empty = "coming soon" button.
   KIOSK_DOWNLOAD_URL: "",
+
+  // Shop map (Amazon Location). The hosted site gets the key at deploy time; locally it
+  // stays empty and the register page shows the coordinate boxes without a map.
+  MAP_STYLE_URL: "https://maps.geo.ap-south-1.amazonaws.com/v2/styles/Standard/descriptor",
+  MAP_API_KEY: "",
 });
