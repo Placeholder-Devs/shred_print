@@ -164,3 +164,61 @@ def test_shredder_functions_and_stream_trigger() -> None:
     policies = json.dumps(_of_type(template, "AWS::IAM::Policy"))
     assert "vault/" not in policies
     assert "ephemeral/*" in policies
+
+
+def _kms_actions_by_handler(template: dict) -> dict[str, set[str]]:
+    """Which KMS actions each Lambda's role may call."""
+    role_actions: dict[str, set[str]] = {}
+    for pol in _of_type(template, "AWS::IAM::Policy"):
+        props = pol["Properties"]
+        acts: set[str] = set()
+        for st in props["PolicyDocument"]["Statement"]:
+            a = st["Action"]
+            acts.update(x for x in ([a] if isinstance(a, str) else a) if x.startswith("kms:"))
+        for role in props.get("Roles", []):
+            role_actions.setdefault(role["Ref"], set()).update(acts)
+    out = {}
+    for f in _of_type(template, "AWS::Lambda::Function"):
+        props = f["Properties"]
+        if "Handler" in props:
+            out[props["Handler"]] = role_actions.get(props["Role"]["Fn::GetAtt"][0], set())
+    return out
+
+
+def test_receipt_signing_key_and_least_privilege() -> None:
+    template = _synth()
+    keys = _of_type(template, "AWS::KMS::Key")
+    assert len(keys) == 1
+    key = keys[0]
+    assert key["Properties"]["KeySpec"] == "ECC_NIST_P256"
+    assert key["Properties"]["KeyUsage"] == "SIGN_VERIFY"
+    assert key["Properties"]["PendingWindowInDays"] == 7
+    assert key["DeletionPolicy"] == "Delete"
+
+    actions = _kms_actions_by_handler(template)
+    assert actions["shredder_fn.handler.lambda_handler"] == {"kms:Sign"}
+    assert actions["api_fn.handler.lambda_handler"] == {"kms:GetPublicKey"}
+    assert actions["ws_router_fn.handler.lambda_handler"] == set()
+    assert actions["shredder_fn.trigger.lambda_handler"] == set()
+
+    fns = {f["Properties"]["Handler"]: f["Properties"] for f in _of_type(template, "AWS::Lambda::Function") if "Handler" in f["Properties"]}
+    for handler in ("api_fn.handler.lambda_handler", "shredder_fn.handler.lambda_handler"):
+        assert "RECEIPT_KEY_ID" in fns[handler]["Environment"]["Variables"]
+
+    routes = _route_keys(template)
+    assert "GET /v1/sessions/{session_id}/receipt" in routes
+    assert "GET /v1/receipts/public-key" in routes
+
+
+def test_http_api_cors_for_web_portal() -> None:
+    api = _of_type(_synth(), "AWS::ApiGatewayV2::Api")
+    cors = next(a["Properties"]["CorsConfiguration"] for a in api if a["Properties"].get("ProtocolType") == "HTTP")
+    assert cors["AllowOrigins"] == ["http://localhost:8080"]
+    assert set(cors["AllowMethods"]) == {"GET", "POST", "OPTIONS"}
+    assert set(cors["AllowHeaders"]) == {"Authorization", "Content-Type"}
+
+    api = _of_type(_synth({"portalOrigins": "http://localhost:8080, https://main.example.amplifyapp.com"}), "AWS::ApiGatewayV2::Api")
+    cors = next(a["Properties"]["CorsConfiguration"] for a in api if a["Properties"].get("ProtocolType") == "HTTP")
+    assert cors["AllowOrigins"] == ["http://localhost:8080", "https://main.example.amplifyapp.com"]
+    ws = next(a for a in api if a["Properties"].get("ProtocolType") == "WEBSOCKET")
+    assert "CorsConfiguration" not in ws["Properties"]
