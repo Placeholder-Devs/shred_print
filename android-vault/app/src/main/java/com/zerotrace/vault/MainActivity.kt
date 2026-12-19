@@ -33,7 +33,12 @@ import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.textfield.TextInputEditText
+import com.zerotrace.vault.auth.AuthFormValidator
+import com.zerotrace.vault.auth.CodeError
 import com.zerotrace.vault.auth.CognitoAuthClient
+import com.zerotrace.vault.auth.EmailError
+import com.zerotrace.vault.auth.PasswordError
+import com.zerotrace.vault.auth.UsernameError
 import com.zerotrace.vault.crypto.CryptoEnvelope
 import com.zerotrace.vault.crypto.KeyWrap
 import com.zerotrace.vault.net.HttpLocationVerifier
@@ -43,6 +48,9 @@ import com.zerotrace.vault.net.LocationStatus
 import com.zerotrace.vault.net.LocationVerifier
 import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
+import com.zerotrace.vault.ui.AuthErrorKind
+import com.zerotrace.vault.ui.AuthScreenMode
+import com.zerotrace.vault.ui.AuthScreenState
 import com.zerotrace.vault.ui.FlowPhase
 import com.zerotrace.vault.ui.FlowProblem
 import com.zerotrace.vault.ui.PrintFlowState
@@ -60,10 +68,34 @@ class MainActivity : AppCompatActivity() {
 
     // Signed out
     private lateinit var layoutSignedOut: View
+    private lateinit var layoutAuthSignIn: View
     private lateinit var editCognitoUsername: TextInputEditText
     private lateinit var editCognitoPassword: TextInputEditText
     private lateinit var textSignInMessage: TextView
     private lateinit var btnSignIn: MaterialButton
+    private lateinit var btnGoToSignUp: MaterialButton
+
+    private lateinit var layoutAuthSignUp: View
+    private lateinit var editSignUpUsername: TextInputEditText
+    private lateinit var editSignUpEmail: TextInputEditText
+    private lateinit var editSignUpPassword: TextInputEditText
+    private lateinit var textSignUpMessage: TextView
+    private lateinit var btnSignUp: MaterialButton
+    private lateinit var btnSignUpToSignIn: MaterialButton
+
+    private lateinit var layoutAuthConfirm: View
+    private lateinit var textConfirmSubtitle: TextView
+    private lateinit var editConfirmCode: TextInputEditText
+    private lateinit var textConfirmMessage: TextView
+    private lateinit var btnConfirmSignUp: MaterialButton
+    private lateinit var btnResendCode: MaterialButton
+    private lateinit var btnConfirmBackToSignIn: MaterialButton
+
+    private var authState = AuthScreenState()
+    // Held in memory only between SignUp and ConfirmSignUp auto-sign-in; wiped immediately after.
+    private var pendingSignUpPassword: CharArray? = null
+    private var authGeneration: Int = 0
+    private var authBusy: Boolean = false
 
     // Signed in
     private lateinit var layoutSignedIn: View
@@ -162,10 +194,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         layoutSignedOut = findViewById(R.id.layoutSignedOut)
+        layoutAuthSignIn = findViewById(R.id.layoutAuthSignIn)
         editCognitoUsername = findViewById(R.id.editCognitoUsername)
         editCognitoPassword = findViewById(R.id.editCognitoPassword)
         textSignInMessage = findViewById(R.id.textSignInMessage)
         btnSignIn = findViewById(R.id.btnSignIn)
+        btnGoToSignUp = findViewById(R.id.btnGoToSignUp)
+
+        layoutAuthSignUp = findViewById(R.id.layoutAuthSignUp)
+        editSignUpUsername = findViewById(R.id.editSignUpUsername)
+        editSignUpEmail = findViewById(R.id.editSignUpEmail)
+        editSignUpPassword = findViewById(R.id.editSignUpPassword)
+        textSignUpMessage = findViewById(R.id.textSignUpMessage)
+        btnSignUp = findViewById(R.id.btnSignUp)
+        btnSignUpToSignIn = findViewById(R.id.btnSignUpToSignIn)
+
+        layoutAuthConfirm = findViewById(R.id.layoutAuthConfirm)
+        textConfirmSubtitle = findViewById(R.id.textConfirmSubtitle)
+        editConfirmCode = findViewById(R.id.editConfirmCode)
+        textConfirmMessage = findViewById(R.id.textConfirmMessage)
+        btnConfirmSignUp = findViewById(R.id.btnConfirmSignUp)
+        btnResendCode = findViewById(R.id.btnResendCode)
+        btnConfirmBackToSignIn = findViewById(R.id.btnConfirmBackToSignIn)
 
         layoutSignedIn = findViewById(R.id.layoutSignedIn)
         textSignedInAs = findViewById(R.id.textSignedInAs)
@@ -194,14 +244,94 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
+        btnGoToSignUp.setOnClickListener { switchToSignUp() }
+        btnSignUp.setOnClickListener { handleSignUp() }
+        editSignUpPassword.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                handleSignUp()
+                true
+            } else {
+                false
+            }
+        }
+        btnSignUpToSignIn.setOnClickListener { switchToSignIn(clearBanners = true) }
+        btnConfirmSignUp.setOnClickListener { handleConfirmSignUp() }
+        editConfirmCode.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                handleConfirmSignUp()
+                true
+            } else {
+                false
+            }
+        }
+        btnResendCode.setOnClickListener { handleResendCode() }
+        btnConfirmBackToSignIn.setOnClickListener { switchToSignIn(clearBanners = true) }
         btnSignOut.setOnClickListener { handleSignOut() }
 
         render()
     }
 
-    // ---------------------------------------------------------------- sign in / out
+    // ---------------------------------------------------------------- sign in / up / out
+
+    private fun clearPendingSignUpPassword() {
+        pendingSignUpPassword?.fill('\u0000')
+        pendingSignUpPassword = null
+    }
+
+    private fun clearAuthInputs() {
+        editCognitoPassword.setText("")
+        editSignUpPassword.setText("")
+        editConfirmCode.setText("")
+    }
+
+    private fun clearAuthBanners() {
+        textSignInMessage.visibility = View.GONE
+        textSignUpMessage.visibility = View.GONE
+        textConfirmMessage.visibility = View.GONE
+    }
+
+    private fun setAuthBusy(busy: Boolean) {
+        authBusy = busy
+        btnSignIn.isEnabled = !busy
+        btnGoToSignUp.isEnabled = !busy
+        btnSignUp.isEnabled = !busy
+        btnSignUpToSignIn.isEnabled = !busy
+        btnConfirmSignUp.isEnabled = !busy
+        btnResendCode.isEnabled = !busy
+        btnConfirmBackToSignIn.isEnabled = !busy
+        if (!busy) {
+            btnSignIn.text = getString(R.string.btn_sign_in)
+            btnSignUp.text = getString(R.string.btn_create_account)
+            btnConfirmSignUp.text = getString(R.string.btn_confirm_and_sign_in)
+            btnResendCode.text = getString(R.string.btn_resend_code)
+        }
+    }
+
+    private fun switchToSignUp() {
+        if (authBusy) return
+        authGeneration++
+        clearPendingSignUpPassword()
+        clearAuthInputs()
+        clearAuthBanners()
+        authState = authState.toSignUp()
+        render()
+    }
+
+    private fun switchToSignIn(prefillUsername: String = authState.pendingUsername, clearBanners: Boolean = false) {
+        if (authBusy) return
+        authGeneration++
+        clearPendingSignUpPassword()
+        clearAuthInputs()
+        if (clearBanners) clearAuthBanners()
+        authState = authState.toSignIn(prefillUsername)
+        if (authState.pendingUsername.isNotEmpty()) {
+            editCognitoUsername.setText(authState.pendingUsername)
+        }
+        render()
+    }
 
     private fun handleSignIn() {
+        if (authBusy) return
         // Cognito sign-in only. Dev auth (X-ZeroTrace-Dev-Auth) is off on the shared backend.
         val username = editCognitoUsername.text?.toString()?.trim().orEmpty()
         val password = editCognitoPassword.text?.toString().orEmpty()
@@ -211,8 +341,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         val authClient = CognitoAuthClient(region = BuildConfig.COGNITO_REGION)
+        val gen = ++authGeneration
         textSignInMessage.visibility = View.GONE
-        btnSignIn.isEnabled = false
+        setAuthBusy(true)
         btnSignIn.text = getString(R.string.signing_in)
 
         executor.execute {
@@ -223,16 +354,34 @@ class MainActivity : AppCompatActivity() {
                     password
                 )
                 runOnUiThread {
+                    if (gen != authGeneration) return@runOnUiThread
                     activeSession = session
-                    editCognitoPassword.setText("")
-                    resetSignInButton()
+                    clearPendingSignUpPassword()
+                    clearAuthInputs()
+                    clearAuthBanners()
+                    authState = AuthScreenState()
+                    setAuthBusy(false)
                     resetFlow()
                     render()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
+                    if (gen != authGeneration) return@runOnUiThread
                     activeSession = null
-                    resetSignInButton()
+                    setAuthBusy(false)
+                    if (e is CognitoAuthClient.AuthException && e.errorType == "UserNotConfirmedException") {
+                        clearPendingSignUpPassword()
+                        clearAuthInputs()
+                        clearAuthBanners()
+                        authState = authState.onUserNotConfirmedDuringSignIn(username)
+                        ThemeViews.showBanner(
+                            textConfirmMessage,
+                            getString(R.string.error_user_not_confirmed),
+                            Tone.INFO
+                        )
+                        render()
+                        return@runOnUiThread
+                    }
                     ThemeViews.showBanner(
                         textSignInMessage,
                         getString(R.string.sign_in_failed, reasonFor(e)),
@@ -244,33 +393,261 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleSignUp() {
+        if (authBusy) return
+        val username = editSignUpUsername.text?.toString()?.trim().orEmpty()
+        val email = editSignUpEmail.text?.toString()?.trim().orEmpty()
+        val password = editSignUpPassword.text?.toString().orEmpty()
+
+        val validation = AuthFormValidator.validateSignUp(username, email, password)
+        if (!validation.isValid) {
+            val messageRes = when {
+                validation.usernameError == UsernameError.INVALID -> R.string.validation_username_invalid
+                validation.emailError == EmailError.INVALID -> R.string.validation_email_invalid
+                validation.passwordError == PasswordError.TOO_WEAK -> R.string.validation_password_weak
+                else -> R.string.error_invalid_parameter
+            }
+            ThemeViews.showBanner(textSignUpMessage, getString(messageRes), Tone.BAD)
+            return
+        }
+
+        val authClient = CognitoAuthClient(region = BuildConfig.COGNITO_REGION)
+        val gen = ++authGeneration
+        textSignUpMessage.visibility = View.GONE
+        setAuthBusy(true)
+        btnSignUp.text = getString(R.string.creating_account)
+
+        executor.execute {
+            try {
+                val result = authClient.signUpWithCognito(
+                    BuildConfig.COGNITO_CLIENT_ID,
+                    username,
+                    email,
+                    password
+                )
+                if (result.userConfirmed) {
+                    val session = authClient.signInWithCognito(
+                        BuildConfig.COGNITO_CLIENT_ID,
+                        username,
+                        password
+                    )
+                    runOnUiThread {
+                        if (gen != authGeneration) return@runOnUiThread
+                        activeSession = session
+                        clearPendingSignUpPassword()
+                        clearAuthInputs()
+                        clearAuthBanners()
+                        authState = AuthScreenState()
+                        setAuthBusy(false)
+                        resetFlow()
+                        render()
+                    }
+                    return@execute
+                }
+                val pwChars = password.toCharArray()
+                runOnUiThread {
+                    if (gen != authGeneration) {
+                        pwChars.fill('\u0000')
+                        return@runOnUiThread
+                    }
+                    clearPendingSignUpPassword()
+                    pendingSignUpPassword = pwChars
+                    editSignUpPassword.setText("")
+                    editConfirmCode.setText("")
+                    clearAuthBanners()
+                    authState = authState.toConfirmEmail(
+                        username = username,
+                        destination = result.destination,
+                        hasPassword = true
+                    )
+                    setAuthBusy(false)
+                    render()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (gen != authGeneration) return@runOnUiThread
+                    setAuthBusy(false)
+                    ThemeViews.showBanner(textSignUpMessage, authErrorMessage(e, forConfirm = false), Tone.BAD)
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun handleConfirmSignUp() {
+        if (authBusy) return
+        val code = editConfirmCode.text?.toString()?.trim().orEmpty()
+        if (AuthFormValidator.validateConfirmationCode(code) == CodeError.INVALID) {
+            ThemeViews.showBanner(textConfirmMessage, getString(R.string.validation_code_invalid), Tone.BAD)
+            return
+        }
+        val username = authState.pendingUsername
+        if (username.isEmpty()) {
+            switchToSignIn(clearBanners = true)
+            return
+        }
+
+        val authClient = CognitoAuthClient(region = BuildConfig.COGNITO_REGION)
+        val gen = ++authGeneration
+        // Take ownership of the temporary password array and wipe it in finally.
+        val pwChars = pendingSignUpPassword
+        pendingSignUpPassword = null
+        textConfirmMessage.visibility = View.GONE
+        setAuthBusy(true)
+        btnConfirmSignUp.text = getString(R.string.confirming_account)
+
+        executor.execute {
+            var session: CognitoAuthClient.AuthSession? = null
+            var confirmSucceeded = false
+            var autoSignInFailed = false
+            var confirmError: Exception? = null
+            try {
+                authClient.confirmSignUp(BuildConfig.COGNITO_CLIENT_ID, username, code)
+                confirmSucceeded = true
+                if (pwChars != null) {
+                    val tempPassword = String(pwChars)
+                    try {
+                        session = authClient.signInWithCognito(
+                            BuildConfig.COGNITO_CLIENT_ID,
+                            username,
+                            tempPassword
+                        )
+                    } catch (_: Exception) {
+                        autoSignInFailed = true
+                    }
+                }
+            } catch (e: Exception) {
+                confirmError = e
+            } finally {
+                if (confirmSucceeded || pwChars == null) {
+                    pwChars?.fill('\u0000')
+                }
+            }
+
+            runOnUiThread {
+                if (gen != authGeneration) {
+                    pwChars?.fill('\u0000')
+                    return@runOnUiThread
+                }
+                setAuthBusy(false)
+                if (!confirmSucceeded) {
+                    // Keep pending password only while user retries a mistyped/expired code.
+                    if (pwChars != null) pendingSignUpPassword = pwChars
+                    ThemeViews.showBanner(
+                        textConfirmMessage,
+                        authErrorMessage(confirmError ?: IllegalStateException(), forConfirm = true),
+                        Tone.BAD
+                    )
+                    render()
+                    return@runOnUiThread
+                }
+                if (session != null) {
+                    activeSession = session
+                    clearPendingSignUpPassword()
+                    clearAuthInputs()
+                    clearAuthBanners()
+                    authState = AuthScreenState()
+                    resetFlow()
+                    render()
+                } else {
+                    clearPendingSignUpPassword()
+                    clearAuthInputs()
+                    clearAuthBanners()
+                    authState = authState.afterConfirmWithoutAutoSignIn()
+                    editCognitoUsername.setText(authState.pendingUsername)
+                    ThemeViews.showBanner(
+                        textSignInMessage,
+                        getString(R.string.account_confirmed_sign_in),
+                        if (autoSignInFailed) Tone.INFO else Tone.OK
+                    )
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun handleResendCode() {
+        if (authBusy) return
+        val username = authState.pendingUsername
+        if (username.isEmpty()) {
+            switchToSignIn(clearBanners = true)
+            return
+        }
+
+        val authClient = CognitoAuthClient(region = BuildConfig.COGNITO_REGION)
+        val gen = ++authGeneration
+        textConfirmMessage.visibility = View.GONE
+        setAuthBusy(true)
+        btnResendCode.text = getString(R.string.resending_code)
+
+        executor.execute {
+            try {
+                val dest = authClient.resendConfirmationCode(BuildConfig.COGNITO_CLIENT_ID, username)
+                runOnUiThread {
+                    if (gen != authGeneration) return@runOnUiThread
+                    authState = authState.onResendSucceeded(dest)
+                    setAuthBusy(false)
+                    val msg = if (!dest.isNullOrBlank()) {
+                        getString(R.string.code_resent_with_dest, dest)
+                    } else {
+                        getString(R.string.code_resent_generic)
+                    }
+                    ThemeViews.showBanner(textConfirmMessage, msg, Tone.OK)
+                    render()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (gen != authGeneration) return@runOnUiThread
+                    setAuthBusy(false)
+                    ThemeViews.showBanner(textConfirmMessage, authErrorMessage(e, forConfirm = true), Tone.BAD)
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun authErrorMessage(e: Exception, forConfirm: Boolean): String = when (e) {
+        is CognitoAuthClient.AuthException -> when (AuthErrorKind.fromCognitoErrorType(e.errorType)) {
+            AuthErrorKind.USERNAME_EXISTS -> getString(R.string.error_username_exists)
+            AuthErrorKind.INVALID_PASSWORD -> getString(R.string.error_invalid_password)
+            AuthErrorKind.INVALID_PARAMETER -> getString(R.string.error_invalid_parameter)
+            AuthErrorKind.CODE_MISMATCH -> getString(R.string.error_code_mismatch)
+            AuthErrorKind.EXPIRED_CODE -> getString(R.string.error_expired_code)
+            AuthErrorKind.USER_NOT_CONFIRMED -> getString(R.string.error_user_not_confirmed)
+            AuthErrorKind.NOT_AUTHORIZED -> getString(
+                if (forConfirm) R.string.error_not_authorized_confirm else R.string.error_wrong_login
+            )
+            AuthErrorKind.USER_NOT_FOUND -> getString(
+                if (forConfirm) R.string.error_user_not_found_confirm else R.string.error_wrong_login
+            )
+            AuthErrorKind.RATE_LIMITED -> getString(R.string.error_rate_limited)
+            AuthErrorKind.CODE_DELIVERY_FAILURE -> getString(R.string.error_code_delivery_failure)
+            AuthErrorKind.GENERIC_REFUSED -> getString(R.string.error_sign_in_refused)
+        }
+        is java.io.IOException -> getString(R.string.error_network)
+        else -> getString(R.string.error_unknown)
+    }
+
     /**
      * Short, plain reason for the user. Never shows raw server bodies: an S3 error body can
      * echo the presigned URL's signed query (incl. the session token), Cognito bodies are noise.
      */
     private fun reasonFor(e: Exception): String = when (e) {
-        is CognitoAuthClient.AuthException -> {
-            val msg = e.message.orEmpty()
-            if (msg.contains("NotAuthorizedException") || msg.contains("UserNotFoundException")) {
-                getString(R.string.error_wrong_login)
-            } else {
-                getString(R.string.error_sign_in_refused)
-            }
-        }
+        is CognitoAuthClient.AuthException -> authErrorMessage(e, forConfirm = false)
         is VaultApiClient.VaultApiException -> getString(R.string.error_http, e.statusCode)
         is java.io.IOException -> getString(R.string.error_network)
         else -> e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.error_unknown)
     }
 
-    private fun resetSignInButton() {
-        btnSignIn.isEnabled = true
-        btnSignIn.text = getString(R.string.btn_sign_in)
-    }
-
     private fun handleSignOut() {
+        authGeneration++
         resetFlow()
         activeSession = null
-        textSignInMessage.visibility = View.GONE
+        clearPendingSignUpPassword()
+        clearAuthInputs()
+        clearAuthBanners()
+        authState = AuthScreenState()
+        setAuthBusy(false)
         render()
     }
 
@@ -1023,7 +1400,20 @@ class MainActivity : AppCompatActivity() {
         val session = activeSession
         layoutSignedOut.visibility = if (session == null) View.VISIBLE else View.GONE
         layoutSignedIn.visibility = if (session == null) View.GONE else View.VISIBLE
-        if (session == null) return
+        if (session == null) {
+            layoutAuthSignIn.visibility = if (authState.mode == AuthScreenMode.SIGN_IN) View.VISIBLE else View.GONE
+            layoutAuthSignUp.visibility = if (authState.mode == AuthScreenMode.SIGN_UP) View.VISIBLE else View.GONE
+            layoutAuthConfirm.visibility = if (authState.mode == AuthScreenMode.CONFIRM_EMAIL) View.VISIBLE else View.GONE
+            if (authState.mode == AuthScreenMode.CONFIRM_EMAIL) {
+                val dest = authState.maskedDestination
+                textConfirmSubtitle.text = if (!dest.isNullOrBlank()) {
+                    getString(R.string.confirm_body_with_dest, dest)
+                } else {
+                    getString(R.string.confirm_body_generic)
+                }
+            }
+            return
+        }
 
         textSignedInAs.text = getString(R.string.signed_in_as, session.username)
         // While the key is being wrapped on the worker thread, signing out would wipe K_doc
@@ -1156,6 +1546,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        authGeneration++
+        clearPendingSignUpPassword()
+        clearAuthInputs()
         clearPendingPass()
         executor.shutdownNow()
     }
