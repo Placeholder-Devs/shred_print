@@ -1,15 +1,27 @@
 package com.zerotrace.vault
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
@@ -17,6 +29,12 @@ import com.google.android.material.textfield.TextInputLayout
 import com.zerotrace.vault.auth.CognitoAuthClient
 import com.zerotrace.vault.crypto.CryptoEnvelope
 import com.zerotrace.vault.crypto.KeyWrap
+import com.zerotrace.vault.net.FakeLocationVerifier
+import com.zerotrace.vault.net.HttpLocationVerifier
+import com.zerotrace.vault.net.LocationDisplay
+import com.zerotrace.vault.net.LocationResult
+import com.zerotrace.vault.net.LocationStatus
+import com.zerotrace.vault.net.LocationVerifier
 import com.zerotrace.vault.net.OwnerWebSocketClient
 import com.zerotrace.vault.net.VaultApiClient
 import com.zerotrace.vault.ui.PrinterPolicy
@@ -52,6 +70,20 @@ class MainActivity : AppCompatActivity() {
     private var approveDialog: AlertDialog? = null
     private var selectedUri: Uri? = null
     private var selectedDisplayName: String = "document"
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var receiptExpiryRunnable: Runnable? = null
+    private var receiptOpenedForSessionId: String? = null
+    private var pendingLocationPermissionCallback: ((Boolean) -> Unit)? = null
+    private var activeLocationListener: LocationListener? = null
+    private var debugLocationStateIndex: Int = 0
+
+    private val requestLocationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        val callback = pendingLocationPermissionCallback
+        pendingLocationPermissionCallback = null
+        callback?.invoke(granted)
+    }
 
     // Storage Access Framework ACTION_OPEN_DOCUMENT picker for PDF and images
     private val openDocumentLauncher = registerForActivityResult(
@@ -108,6 +140,34 @@ class MainActivity : AppCompatActivity() {
             openDocumentLauncher.launch(arrayOf("application/pdf", "image/*"))
         }
         btnEncryptUpload.setOnClickListener { handleEncryptAndUpload() }
+
+        if (BuildConfig.DEBUG) {
+            val btnDebugFakeReceipt = findViewById<MaterialButton>(R.id.btnDebugFakeReceipt)
+            val btnDebugFakeApprove = findViewById<MaterialButton>(R.id.btnDebugFakeApprove)
+            btnDebugFakeReceipt.visibility = View.VISIBLE
+            btnDebugFakeApprove.visibility = View.VISIBLE
+            btnDebugFakeReceipt.setOnClickListener {
+                startActivity(ReceiptActivity.createDebugFakeIntent(this))
+            }
+            btnDebugFakeApprove.setOnClickListener {
+                val fakeStates = listOf(
+                    LocationResult(LocationStatus.VERIFIED, 45),
+                    LocationResult(LocationStatus.TOO_FAR, 1450),
+                    LocationResult(LocationStatus.UNVERIFIED, null)
+                )
+                val nextResult = fakeStates[debugLocationStateIndex % fakeStates.size]
+                debugLocationStateIndex += 1
+                showApprovePrintDialog(
+                    event = OwnerWebSocketClient.KioskPubkeyEvent(
+                        pkKioskB64 = "AAAA",
+                        printerClass = "Driver-Spooler Mode",
+                        printerName = "Debug Fake Printer"
+                    ),
+                    locationVerifierOverride = FakeLocationVerifier(nextResult),
+                    isFakeModal = true
+                )
+            }
+        }
     }
 
     private fun applyAuthModeVisibility(useDevAuth: Boolean) {
@@ -204,6 +264,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     pendingPass = heldPass
                     pendingSessionId = pass.sessionId
+                    receiptOpenedForSessionId = null
                     updateUploadButtonState()
                     setStatus(
                         "Print Pass ready (phone-only vault, nothing stored in vault/).\n" +
@@ -215,6 +276,7 @@ class MainActivity : AppCompatActivity() {
                             "K_doc held in memory until you approve the print."
                     )
                     connectOwnerWebSocket(pass.sessionId, session)
+                    scheduleReceiptExpiryTimer(pass.sessionId, pass.expiresAt)
                 }
             } catch (e: Exception) {
                 CryptoEnvelope.wipe(plaintext)
@@ -259,10 +321,14 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onWipeAttested(event: OwnerWebSocketClient.WipeAttestedEvent) {
                     runOnUiThread {
+                        val completedSessionId = pendingSessionId
                         appendStatus(event.toStatusText())
                         ownerWsClient?.close()
                         ownerWsClient = null
                         pendingSessionId = null
+                        if (completedSessionId != null) {
+                            openReceiptForSession(completedSessionId)
+                        }
                     }
                 }
 
@@ -289,11 +355,16 @@ class MainActivity : AppCompatActivity() {
         wsClient.connect()
     }
 
-    private fun showApprovePrintDialog(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+    private fun showApprovePrintDialog(
+        event: OwnerWebSocketClient.KioskPubkeyEvent,
+        locationVerifierOverride: LocationVerifier? = null,
+        isFakeModal: Boolean = false
+    ) {
         approveDialog?.dismiss()
         val dialogView = layoutInflater.inflate(R.layout.dialog_approve_print, null)
         val textPrinterName = dialogView.findViewById<TextView>(R.id.textPrinterName)
         val textPrinterClass = dialogView.findViewById<TextView>(R.id.textPrinterClass)
+        val textLocationStatus = dialogView.findViewById<TextView>(R.id.textLocationStatus)
         val textPrinterWarning = dialogView.findViewById<TextView>(R.id.textPrinterWarning)
         val btnApprove = dialogView.findViewById<MaterialButton>(R.id.btnApprovePrint)
         val btnDeny = dialogView.findViewById<MaterialButton>(R.id.btnDenyPrint)
@@ -317,17 +388,231 @@ class MainActivity : AppCompatActivity() {
         btnApprove.setOnClickListener {
             btnApprove.isEnabled = false
             btnDeny.isEnabled = false
-            handleApprovePrint(event, dialog)
+            stopLocationUpdates()
+            if (isFakeModal) {
+                approveDialog = null
+                dialog.dismiss()
+                Toast.makeText(this, "Fake modal: no action taken", Toast.LENGTH_SHORT).show()
+            } else {
+                handleApprovePrint(event, dialog)
+            }
         }
         btnDeny.setOnClickListener {
             btnApprove.isEnabled = false
             btnDeny.isEnabled = false
-            handleDenyPrint(dialog)
+            stopLocationUpdates()
+            if (isFakeModal) {
+                approveDialog = null
+                dialog.dismiss()
+                Toast.makeText(this, "Fake modal: no action taken", Toast.LENGTH_SHORT).show()
+            } else {
+                handleDenyPrint(dialog)
+            }
+        }
+        dialog.setOnDismissListener {
+            stopLocationUpdates()
+            pendingLocationPermissionCallback = null
         }
 
         dialog.show()
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         approveDialog = dialog
+
+        startModalLocationCheck(textLocationStatus, dialog, locationVerifierOverride)
+    }
+
+    private fun startModalLocationCheck(
+        textLocationStatus: TextView,
+        dialog: AlertDialog,
+        locationVerifierOverride: LocationVerifier?
+    ) {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (granted) {
+            fetchDeviceLocationAndVerify(textLocationStatus, dialog, locationVerifierOverride)
+            return
+        }
+
+        textLocationStatus.text = "Requesting location permission..."
+        pendingLocationPermissionCallback = { isGranted ->
+            if (!dialog.isShowing) {
+                // Modal already closed by Approve/Deny.
+            } else if (isGranted) {
+                fetchDeviceLocationAndVerify(textLocationStatus, dialog, locationVerifierOverride)
+            } else {
+                applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
+            }
+        }
+        requestLocationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun fetchDeviceLocationAndVerify(
+        textLocationStatus: TextView,
+        dialog: AlertDialog,
+        locationVerifierOverride: LocationVerifier?
+    ) {
+        if (locationVerifierOverride != null) {
+            // In debug fake mode, still test permission gate above, then verify with fake coordinates.
+            submitLocationVerification(0.0, 0.0, textLocationStatus, dialog, locationVerifierOverride)
+            return
+        }
+
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
+            return
+        }
+
+        val lastKnown = try {
+            lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        } catch (_: Exception) {
+            null
+        }
+
+        if (lastKnown != null) {
+            submitLocationVerification(
+                lastKnown.latitude,
+                lastKnown.longitude,
+                textLocationStatus,
+                dialog,
+                null
+            )
+            return
+        }
+
+        val provider = when {
+            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            else -> null
+        }
+
+        if (provider == null) {
+            applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
+            return
+        }
+
+        var completed = false
+        val timeoutRunnable = Runnable {
+            if (!completed) {
+                completed = true
+                stopLocationUpdates()
+                if (dialog.isShowing) {
+                    applyLocationResult(
+                        textLocationStatus,
+                        LocationResult(LocationStatus.UNVERIFIED, null)
+                    )
+                }
+            }
+        }
+
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                if (completed) return
+                completed = true
+                mainHandler.removeCallbacks(timeoutRunnable)
+                stopLocationUpdates()
+                if (dialog.isShowing) {
+                    submitLocationVerification(
+                        location.latitude,
+                        location.longitude,
+                        textLocationStatus,
+                        dialog,
+                        null
+                    )
+                }
+            }
+
+            override fun onProviderDisabled(provider: String) {}
+            override fun onProviderEnabled(provider: String) {}
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        }
+
+        activeLocationListener = listener
+        try {
+            lm.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
+            mainHandler.postDelayed(timeoutRunnable, 3_000L)
+        } catch (_: Exception) {
+            stopLocationUpdates()
+            applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
+        }
+    }
+
+    private fun submitLocationVerification(
+        lat: Double,
+        lng: Double,
+        textLocationStatus: TextView,
+        dialog: AlertDialog,
+        locationVerifierOverride: LocationVerifier?
+    ) {
+        val session = activeSession
+        val sessionId = pendingSessionId
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+
+        val verifier: LocationVerifier = locationVerifierOverride ?: run {
+            if (session == null || sessionId == null || apiBaseUrl.isEmpty()) {
+                applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
+                return
+            }
+            HttpLocationVerifier(baseUrl = apiBaseUrl)
+        }
+
+        val auth = if (session != null) {
+            VaultApiClient.AuthConfig(
+                useDevAuthHeader = session.isDevAuth,
+                devUserId = if (session.isDevAuth) session.userId else null,
+                jwtToken = session.idToken ?: session.accessToken
+            )
+        } else {
+            VaultApiClient.AuthConfig(useDevAuthHeader = true, devUserId = "debug-fake")
+        }
+
+        executor.execute {
+            val result = verifier.verifyLocation(
+                sessionId = sessionId ?: "debug-session",
+                lat = lat,
+                lng = lng,
+                auth = auth
+            )
+            runOnUiThread {
+                if (dialog.isShowing) {
+                    applyLocationResult(textLocationStatus, result)
+                }
+            }
+        }
+    }
+
+    private fun applyLocationResult(textLocationStatus: TextView, result: LocationResult) {
+        textLocationStatus.text = LocationDisplay.formatStatusText(result)
+        when (result.status) {
+            LocationStatus.VERIFIED -> {
+                textLocationStatus.setBackgroundColor(Color.parseColor("#DCFCE7"))
+                textLocationStatus.setTextColor(Color.parseColor("#166534"))
+            }
+            LocationStatus.TOO_FAR -> {
+                textLocationStatus.setBackgroundColor(Color.parseColor("#FEE2E2"))
+                textLocationStatus.setTextColor(Color.parseColor("#991B1B"))
+            }
+            LocationStatus.UNVERIFIED -> {
+                textLocationStatus.setBackgroundColor(Color.parseColor("#E2E8F0"))
+                textLocationStatus.setTextColor(Color.parseColor("#334155"))
+            }
+        }
+    }
+
+    private fun stopLocationUpdates() {
+        val listener = activeLocationListener ?: return
+        activeLocationListener = null
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        try {
+            lm?.removeUpdates(listener)
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleApprovePrint(
@@ -423,11 +708,51 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     appendStatus("Print deny request failed ($denyError). K_doc wiped and WebSocket closed.")
                 }
+                if (sessionId != null) {
+                    openReceiptForSession(sessionId)
+                }
             }
         }
     }
 
+    private fun scheduleReceiptExpiryTimer(sessionId: String, expiresAtEpochSec: Long) {
+        cancelReceiptExpiryTimer()
+        val targetMs = (expiresAtEpochSec + 15L) * 1_000L
+        val delayMs = (targetMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val runnable = Runnable {
+            openReceiptForSession(sessionId)
+        }
+        receiptExpiryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    private fun cancelReceiptExpiryTimer() {
+        receiptExpiryRunnable?.let { mainHandler.removeCallbacks(it) }
+        receiptExpiryRunnable = null
+    }
+
+    private fun openReceiptForSession(sessionId: String) {
+        if (receiptOpenedForSessionId == sessionId) return
+        val session = activeSession ?: return
+        val apiBaseUrl = editApiBaseUrl.text?.toString()?.trim().orEmpty()
+        if (apiBaseUrl.isEmpty()) return
+
+        receiptOpenedForSessionId = sessionId
+        cancelReceiptExpiryTimer()
+        val intent = ReceiptActivity.createIntent(
+            context = this,
+            baseUrl = apiBaseUrl,
+            sessionId = sessionId,
+            useDevAuth = session.isDevAuth,
+            devUserId = if (session.isDevAuth) session.userId else null,
+            jwtToken = session.idToken ?: session.accessToken
+        )
+        startActivity(intent)
+    }
+
     private fun clearPendingPass() {
+        cancelReceiptExpiryTimer()
+        stopLocationUpdates()
         approveDialog?.dismiss()
         approveDialog = null
         ownerWsClient?.close()
