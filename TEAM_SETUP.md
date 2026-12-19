@@ -59,7 +59,8 @@ real Cognito accounts.
 - **Monitoring:** dead-letter queues, hourly leftover sweep, alarms → SNS, CloudWatch dashboard, X-Ray (README §4d).
 - **Kiosk GUI** (`shredprint-kiosk`, `--features gui`): see `rust-kiosk/README.md`.
 
-**Not built yet:** Amplify-hosted web portal.
+- **Web portal on Amplify:** `WebPortalUrl` in `outputs.json`. Real sign-in and real receipts (the hosted `config.js` is
+  generated at deploy time with `USE_FAKE_DATA: false`). Its URL is already allowed by CORS.
 
 ---
 
