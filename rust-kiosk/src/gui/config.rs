@@ -16,6 +16,7 @@ const DEFAULT_TEXT_SIZE_PCT: u16 = 100;
 pub struct GuiConfig {
     pub shop_name: String,
     pub printer_uri: String,
+    pub pinned_printer_cert_sha256: Option<String>,
     pub text_size_pct: u16,
     pub motion_enabled: bool,
     pub demo_mode: bool,
@@ -26,6 +27,7 @@ impl Default for GuiConfig {
         Self {
             shop_name: DEFAULT_SHOP_NAME.to_owned(),
             printer_uri: String::new(),
+            pinned_printer_cert_sha256: None,
             text_size_pct: DEFAULT_TEXT_SIZE_PCT,
             motion_enabled: true,
             demo_mode: false,
@@ -164,6 +166,7 @@ mod tests {
         let cfg = GuiConfig {
             shop_name: "Counter 2 · Demo Prints".to_owned(),
             printer_uri: "ipp://192.168.1.50/ipp/print".to_owned(),
+            pinned_printer_cert_sha256: Some("a".repeat(64)),
             text_size_pct: 125,
             motion_enabled: false,
             demo_mode: true,
@@ -202,6 +205,7 @@ mod tests {
         let loaded = load_config_from(&path);
         assert_eq!(loaded.shop_name, "Front Desk");
         assert_eq!(loaded.printer_uri, "");
+        assert_eq!(loaded.pinned_printer_cert_sha256, None);
         assert_eq!(loaded.text_size_pct, 150);
         assert!(loaded.motion_enabled);
         assert!(!loaded.demo_mode);
@@ -240,6 +244,7 @@ mod tests {
         let cfg = GuiConfig {
             shop_name: "Counter 1 · Test Shop".to_owned(),
             printer_uri: "ipp://192.168.1.50/ipp/print".to_owned(),
+            pinned_printer_cert_sha256: Some("0".repeat(64)),
             text_size_pct: 125,
             motion_enabled: true,
             demo_mode: false,
@@ -256,6 +261,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(obj.len(), 5);
+        assert_eq!(obj.len(), 6);
     }
 }

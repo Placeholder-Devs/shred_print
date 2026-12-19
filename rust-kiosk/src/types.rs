@@ -26,6 +26,7 @@ pub struct KioskConfig {
     pub allow_local_mock_ipp: bool,
     pub allow_unknown_printer: bool,
     pub max_document_bytes: usize,
+    pub pinned_printer_cert_sha256: Option<String>,
 }
 
 impl Default for KioskConfig {
@@ -41,6 +42,7 @@ impl Default for KioskConfig {
             allow_local_mock_ipp: false,
             allow_unknown_printer: false,
             max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES,
+            pinned_printer_cert_sha256: None,
         }
     }
 }

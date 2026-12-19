@@ -5,7 +5,9 @@ import com.google.gson.JsonObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
@@ -99,6 +101,44 @@ class KeyWrapTest {
             KeyWrap.wrap(ByteArray(32), CryptoEnvelope.generateKey(), sessionId)
         }
         assertThrows(KeyWrap.KeyWrapException::class.java) { KeyWrap.decodePublicKeyB64("AAAA") }
+    }
+
+    @Test
+    fun deriveSasMatchesSpecFormatAlphabetAndSensitivity() {
+        val sv = json("sas_test_vector.json")
+        assertEquals("SAS-v1", sv.get("scheme").asString)
+        assertEquals("shredprint/sas/v1|", sv.get("domain_separator").asString)
+        assertEquals(KeyWrap.SAS_ALPHABET, sv.get("alphabet").asString)
+
+        val sessionId = sv.get("session_id").asString
+        val pkB64 = sv.get("pk_kiosk_b64").asString
+        val pkBytes = sv.hex("pk_kiosk_hex")
+        val expectedSas = sv.get("sas").asString
+
+        val sas = KeyWrap.deriveSas(sessionId, pkBytes)
+        val sasFromB64 = KeyWrap.deriveSasFromBase64(sessionId, pkB64)
+        assertEquals(expectedSas, sas)
+        assertEquals(expectedSas, sasFromB64)
+        assertTrue(
+            "SAS '$sas' must match Crockford Base32 XXX-XXX format",
+            Regex("^[0-9A-HJKMNP-TV-Z]{3}-[0-9A-HJKMNP-TV-Z]{3}$").matches(sas)
+        )
+        assertFalse(sas.contains('I'))
+        assertFalse(sas.contains('L'))
+        assertFalse(sas.contains('O'))
+        assertFalse(sas.contains('U'))
+
+        // Sensitivity to sessionId and pkKiosk bit flip
+        assertNotEquals(sas, KeyWrap.deriveSas("$sessionId-other", pkBytes))
+        val flippedPk = pkBytes.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        assertNotEquals(sas, KeyWrap.deriveSas(sessionId, flippedPk))
+
+        // Invalid key length rejection
+        assertThrows(IllegalArgumentException::class.java) { KeyWrap.deriveSas(sessionId, ByteArray(0)) }
+        assertThrows(IllegalArgumentException::class.java) { KeyWrap.deriveSas(sessionId, ByteArray(31)) }
+        assertThrows(IllegalArgumentException::class.java) { KeyWrap.deriveSas(sessionId, ByteArray(33)) }
+        assertThrows(KeyWrap.KeyWrapException::class.java) { KeyWrap.deriveSasFromBase64(sessionId, "AAAA") }
+        assertThrows(KeyWrap.KeyWrapException::class.java) { KeyWrap.deriveSasFromBase64(sessionId, "not-valid-b64!!!") }
     }
 
     /**

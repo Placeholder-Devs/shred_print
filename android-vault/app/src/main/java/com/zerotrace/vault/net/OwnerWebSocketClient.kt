@@ -41,7 +41,8 @@ class OwnerWebSocketClient(
     data class KioskPubkeyEvent(
         val pkKioskB64: String,
         val printerClass: String,
-        val printerName: String
+        val printerName: String,
+        val printerTlsMode: String? = null
     )
 
     data class WipeAttestedEvent(
@@ -153,12 +154,18 @@ class OwnerWebSocketClient(
                 val pk = obj.get("pk_kiosk_b64")?.asString.orEmpty()
                 val printerClass = obj.get("printer_class")?.asString ?: "Unknown"
                 val printerName = obj.get("printer_name")?.asString ?: "Unknown printer"
+                val rawTlsMode = obj.get("printer_tls_mode")
+                    ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString
+                    ?.trim()
+                val printerTlsMode = rawTlsMode?.takeIf { it in ALLOWED_PRINTER_TLS_MODES }
                 if (pk.isNotBlank()) {
                     listener.onKioskPubkey(
                         KioskPubkeyEvent(
                             pkKioskB64 = pk,
                             printerClass = printerClass,
-                            printerName = printerName
+                            printerName = printerName,
+                            printerTlsMode = printerTlsMode
                         )
                     )
                 }
@@ -223,6 +230,12 @@ class OwnerWebSocketClient(
     }
 
     companion object {
+        val ALLOWED_PRINTER_TLS_MODES: Set<String> = setOf(
+            "ipps_pinned",
+            "ipps_unpinned",
+            "ipp_plaintext"
+        )
+
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .pingInterval(20, TimeUnit.SECONDS)
             .build()

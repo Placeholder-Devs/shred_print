@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::cognito::{
     refresh_tokens, sign_in_password, CognitoCredentials, CognitoError, CognitoTokens,
 };
-use crate::ipp::{probe_printer, IppError};
+use crate::ipp::{probe_printer_with_plan_pinned, IppError, PrinterTlsMode};
 use crate::kiosk_flow::{
     run_kiosk_session_with_events, KioskEvent, KioskFlowError, KioskSessionOptions, KioskStage,
 };
@@ -41,12 +41,14 @@ pub enum WorkerCommand {
     Probe {
         uri: String,
         allow_local_mock_ipp: bool,
+        pinned_cert_sha256: Option<String>,
     },
     StartJob {
         code: String,
         printer: PrinterInfo,
         allow_local_mock_ipp: bool,
         approval_timeout_secs: u64,
+        pinned_cert_sha256: Option<String>,
     },
     Cancel,
     Shutdown,
@@ -63,22 +65,26 @@ impl fmt::Debug for WorkerCommand {
             Self::Probe {
                 uri,
                 allow_local_mock_ipp,
+                pinned_cert_sha256,
             } => f
                 .debug_struct("Probe")
                 .field("uri", uri)
                 .field("allow_local_mock_ipp", allow_local_mock_ipp)
+                .field("pinned_cert_sha256", pinned_cert_sha256)
                 .finish(),
             Self::StartJob {
                 code,
                 printer,
                 allow_local_mock_ipp,
                 approval_timeout_secs,
+                pinned_cert_sha256,
             } => f
                 .debug_struct("StartJob")
                 .field("code", code)
                 .field("printer", printer)
                 .field("allow_local_mock_ipp", allow_local_mock_ipp)
                 .field("approval_timeout_secs", approval_timeout_secs)
+                .field("pinned_cert_sha256", pinned_cert_sha256)
                 .finish(),
             Self::Cancel => f.write_str("Cancel"),
             Self::Shutdown => f.write_str("Shutdown"),
@@ -102,7 +108,11 @@ pub enum WorkerMessage {
         expires_at_epoch: u64,
     },
     TokenRefreshFailed(CognitoError),
-    ProbeOk(PrinterInfo),
+    ProbeOk {
+        info: PrinterInfo,
+        tls_mode: PrinterTlsMode,
+        observed_cert_sha256: Option<String>,
+    },
     ProbeFailed(IppError),
     JobEvent(KioskEvent),
     JobFinished,
@@ -297,6 +307,7 @@ async fn worker_loop(
             WorkerCommand::Probe {
                 uri,
                 allow_local_mock_ipp,
+                pinned_cert_sha256,
             } => {
                 let client = match ensure_http_client(&mut http_client) {
                     Ok(c) => c,
@@ -310,8 +321,23 @@ async fn worker_loop(
                     }
                 };
 
-                match probe_printer(client, &uri, allow_local_mock_ipp).await {
-                    Ok(info) => emit(&event_tx, &ctx, WorkerMessage::ProbeOk(info)),
+                match probe_printer_with_plan_pinned(
+                    client,
+                    &uri,
+                    allow_local_mock_ipp,
+                    pinned_cert_sha256.as_deref(),
+                )
+                .await
+                {
+                    Ok((info, plan)) => emit(
+                        &event_tx,
+                        &ctx,
+                        WorkerMessage::ProbeOk {
+                            info,
+                            tls_mode: plan.tls_mode,
+                            observed_cert_sha256: plan.observed_cert_sha256,
+                        },
+                    ),
                     Err(err) => emit(&event_tx, &ctx, WorkerMessage::ProbeFailed(err)),
                 }
             }
@@ -321,6 +347,7 @@ async fn worker_loop(
                 printer,
                 allow_local_mock_ipp,
                 approval_timeout_secs,
+                pinned_cert_sha256,
             } => {
                 if tokens.is_none() {
                     emit(
@@ -453,9 +480,12 @@ async fn worker_loop(
                     approval_timeout_secs,
                 };
 
+                let mut job_config = config.clone();
+                job_config.pinned_printer_cert_sha256 = pinned_cert_sha256;
+
                 let result = run_kiosk_session_with_events(
                     client,
-                    &config,
+                    &job_config,
                     &opts,
                     active_tokens,
                     Some(&printer),

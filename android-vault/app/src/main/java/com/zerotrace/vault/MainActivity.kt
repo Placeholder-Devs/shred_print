@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
     private var wsGeneration: Int = 0
     private var approveDialog: AlertDialog? = null
     private var selectedUri: Uri? = null
-    private var selectedDisplayName: String = "document"
+    private var selectedDisplayName: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private var receiptExpiryRunnable: Runnable? = null
     private var pendingLocationPermissionCallback: ((Boolean) -> Unit)? = null
@@ -177,6 +177,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
         val paper = ContextCompat.getColor(this, R.color.paper)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(paper, paper),
@@ -658,11 +662,20 @@ class MainActivity : AppCompatActivity() {
         openDocumentLauncher.launch(arrayOf("application/pdf", "image/*"))
     }
 
+    private fun scrubSensitiveUiText() {
+        if (::textSelectedDoc.isInitialized) textSelectedDoc.text = ""
+        if (::textCode.isInitialized) textCode.text = ""
+        if (::textCodeExpires.isInitialized) textCodeExpires.text = ""
+        if (::textDetail.isInitialized) textDetail.text = ""
+        if (::textBanner.isInitialized) textBanner.text = ""
+        if (::textSignedInAs.isInitialized) textSignedInAs.text = ""
+    }
+
     /** Wipes everything from the current pass and goes back to "Choose a document". */
     private fun resetFlow() {
         clearPendingPass()
         selectedUri = null
-        selectedDisplayName = "document"
+        selectedDisplayName = ""
         pickupCode = null
         codeExpiresAtEpochSec = null
         wipeVerifiedZero = null
@@ -670,6 +683,7 @@ class MainActivity : AppCompatActivity() {
         printOverdue = false
         bannerMessage = null
         detailMessage = null
+        scrubSensitiveUiText()
         flow = PrintFlowState()
     }
 
@@ -761,6 +775,9 @@ class MainActivity : AppCompatActivity() {
     private fun failFlow(message: String?) {
         if (flow.isFinished) return
         clearPendingPass()
+        selectedUri = null
+        selectedDisplayName = ""
+        if (::textSelectedDoc.isInitialized) textSelectedDoc.text = ""
         bannerMessage = message
         bannerTone = Tone.BAD
         flow = flow.fail(FlowProblem.FAILED)
@@ -824,6 +841,9 @@ class MainActivity : AppCompatActivity() {
                         pendingPass?.wipeAll()
                         pendingPass = null
                         pendingSessionId = null
+                        selectedUri = null
+                        selectedDisplayName = ""
+                        if (::textSelectedDoc.isInitialized) textSelectedDoc.text = ""
                         wipeVerifiedZero = event.verifiedZero
                         detailMessage = null
                         flow = flow.advanceTo(FlowPhase.WIPED)
@@ -869,15 +889,45 @@ class MainActivity : AppCompatActivity() {
         val dialogView = layoutInflater.inflate(R.layout.dialog_approve_print, null)
         val textPrinterName = dialogView.findViewById<TextView>(R.id.textPrinterName)
         val textPrinterClass = dialogView.findViewById<TextView>(R.id.textPrinterClass)
+        val textPrinterTlsStatus = dialogView.findViewById<TextView>(R.id.textPrinterTlsStatus)
         val textLocationStatus = dialogView.findViewById<TextView>(R.id.textLocationStatus)
         val textPrinterWarning = dialogView.findViewById<TextView>(R.id.textPrinterWarning)
+        val textSasCode = dialogView.findViewById<TextView>(R.id.textSasCode)
         val btnApprove = dialogView.findViewById<MaterialButton>(R.id.btnApprovePrint)
         val btnDeny = dialogView.findViewById<MaterialButton>(R.id.btnDenyPrint)
 
         textPrinterName.text = getString(R.string.approve_printer, event.printerName)
         textPrinterClass.text = getString(R.string.approve_class, event.printerClass)
+        val (tlsTextRes, tlsTone) = when (event.printerTlsMode) {
+            "ipps_pinned" -> R.string.approve_tls_ipps_pinned to Tone.OK
+            "ipps_unpinned" -> R.string.approve_tls_ipps_unpinned to Tone.WARN
+            "ipp_plaintext" -> R.string.approve_tls_ipp_plaintext to Tone.WARN
+            else -> R.string.approve_tls_unknown to Tone.NEUTRAL
+        }
+        textPrinterTlsStatus.text = getString(tlsTextRes)
+        ThemeViews.applyTone(textPrinterTlsStatus, tlsTone)
         textLocationStatus.text = getString(R.string.checking_location)
         ThemeViews.applyTone(textLocationStatus, Tone.NEUTRAL)
+
+        // Visual SAS bound to (session_id, pk_kiosk) lets the owner detect active MITM key swaps.
+        val sasCode = pendingSessionId?.let { sid ->
+            try {
+                KeyWrap.deriveSasFromBase64(sid, event.pkKioskB64)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (sasCode != null) {
+            textSasCode.text = sasCode
+            textSasCode.textSize = 28f
+            textSasCode.setTextColor(color(R.color.ink))
+            btnApprove.isEnabled = true
+        } else {
+            textSasCode.text = getString(R.string.approve_sas_unavailable)
+            textSasCode.textSize = 14f
+            textSasCode.setTextColor(color(R.color.bad))
+            btnApprove.isEnabled = false
+        }
 
         val warning = PrinterPolicy.warningMessage(event.printerClass)
         if (warning != null) {
@@ -1058,6 +1108,8 @@ class MainActivity : AppCompatActivity() {
         val sessionId = pendingSessionId
         val apiBaseUrl = BuildConfig.API_BASE_URL.trim()
 
+        // HttpLocationVerifier fetches only the shop's public geofence and evaluates Haversine
+        // distance locally on this device; user lat/lng are never sent over the network.
         val verifier: LocationVerifier = locationVerifierOverride ?: run {
             if (session == null || sessionId == null || apiBaseUrl.isEmpty()) {
                 applyLocationResult(textLocationStatus, LocationResult(LocationStatus.UNVERIFIED, null))
@@ -1184,6 +1236,9 @@ class MainActivity : AppCompatActivity() {
         approveDialog = null
         dialog.dismiss()
         clearPendingPass()
+        selectedUri = null
+        selectedDisplayName = ""
+        if (::textSelectedDoc.isInitialized) textSelectedDoc.text = ""
         bannerMessage = null
         bannerTone = Tone.WARN
         flow = flow.fail(FlowProblem.DENIED)
@@ -1232,6 +1287,9 @@ class MainActivity : AppCompatActivity() {
             if (next !== flow) {
                 // The code ran out unused: wipe K_doc and close the WebSocket.
                 clearPendingPass()
+                selectedUri = null
+                selectedDisplayName = ""
+                if (::textSelectedDoc.isInitialized) textSelectedDoc.text = ""
                 flow = next
                 render()
             } else if (!flow.isFinished && flow.phase.ordinal >= FlowPhase.APPROVING.ordinal) {
@@ -1547,6 +1605,12 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         authGeneration++
+        selectedDisplayName = ""
+        selectedUri = null
+        pickupCode = null
+        codeExpiresAtEpochSec = null
+        receiptSessionId = null
+        scrubSensitiveUiText()
         clearPendingSignUpPassword()
         clearAuthInputs()
         clearPendingPass()

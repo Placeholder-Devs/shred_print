@@ -15,6 +15,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::ipp::PrinterTlsMode;
 use crate::types::{PrinterInfo, WipeTelemetry};
 
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -219,6 +220,19 @@ impl KioskWsClient {
         pk_kiosk_b64: &str,
         printer: &PrinterInfo,
     ) -> Result<(), WsError> {
+        self.send_kiosk_pubkey_with_tls(pk_kiosk_b64, printer, None)
+            .await
+    }
+
+    /// Validates the 32-byte X25519 kiosk public key and sends `kiosk-pubkey`
+    /// along with the printer class, sanitized printer name (`<= 128` chars), and
+    /// optional verified `printer_tls_mode` (`"ipps_pinned" | "ipps_unpinned" | "ipp_plaintext"`).
+    pub async fn send_kiosk_pubkey_with_tls(
+        &mut self,
+        pk_kiosk_b64: &str,
+        printer: &PrinterInfo,
+        printer_tls_mode: Option<PrinterTlsMode>,
+    ) -> Result<(), WsError> {
         let pk_trimmed = pk_kiosk_b64.trim();
         let decoded = B64_STANDARD
             .decode(pk_trimmed)
@@ -231,12 +245,15 @@ impl KioskWsClient {
         }
 
         let sanitized_name = sanitize_printer_name(&printer.name);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "action": "kiosk-pubkey",
             "pk_kiosk_b64": pk_trimmed,
             "printer_class": printer.class.as_wire_str(),
             "printer_name": sanitized_name,
         });
+        if let Some(mode) = printer_tls_mode {
+            payload["printer_tls_mode"] = serde_json::Value::String(mode.as_wire_str().to_string());
+        }
         self.send_json(&payload).await
     }
 

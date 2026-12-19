@@ -572,6 +572,18 @@ fn map_ipp_inner(stage: KioskStage, error: &IppError, print_used_up: bool) -> Er
             print_used_up,
             false,
         ),
+        IppError::CertPinMismatch { expected, actual } => build_view(
+            "Printer security certificate changed. Nothing was printed.",
+            "Do not print sensitive documents until you verify the printer and clear or update the saved certificate pin in Printer Setup.",
+            format!(
+                "tls_pin_mismatch (pinned {expected}, got {actual}) · {}",
+                stage.as_str()
+            ),
+            "Check printer",
+            ErrorAction::CheckPrinter,
+            print_used_up,
+            false,
+        ),
         IppError::Http(err) => ipp_transport_view(
             format!("ipp_http_error: {err} · {}", stage.as_str()),
             print_used_up,

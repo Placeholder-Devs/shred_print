@@ -92,6 +92,91 @@ const DIRECT_IPP_FORMATS: &[&str] = &[
     "application/octet-stream",
 ];
 
+/// Verified transport security mode for the kiosk-to-printer LAN link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PrinterTlsMode {
+    #[serde(rename = "ipps_pinned")]
+    IppsPinned,
+    #[serde(rename = "ipps_unpinned")]
+    IppsUnpinned,
+    #[default]
+    #[serde(rename = "ipp_plaintext")]
+    IppPlaintext,
+}
+
+impl PrinterTlsMode {
+    /// Exact wire string sent in `kiosk-pubkey.printer_tls_mode`.
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::IppsPinned => "ipps_pinned",
+            Self::IppsUnpinned => "ipps_unpinned",
+            Self::IppPlaintext => "ipp_plaintext",
+        }
+    }
+}
+
+impl std::fmt::Display for PrinterTlsMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire_str())
+    }
+}
+
+/// Normalizes a SHA-256 hex fingerprint by stripping colons/whitespace and lowercasing.
+pub fn normalize_cert_fingerprint(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Computes the lowercase hex SHA-256 fingerprint of a DER-encoded leaf certificate.
+pub fn cert_sha256_hex(leaf_cert_der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(leaf_cert_der))
+}
+
+/// Verifies a DER-encoded leaf certificate against an optional pinned SHA-256 fingerprint.
+///
+/// - Pin present and matches: returns `(PrinterTlsMode::IppsPinned, computed_hex)`.
+/// - Pin present and mismatches (or malformed): hard-fails with [`IppError::CertPinMismatch`].
+/// - No pin present (`None` or blank): returns `(PrinterTlsMode::IppsUnpinned, computed_hex)`.
+pub fn verify_cert_pin(
+    leaf_cert_der: &[u8],
+    pinned_sha256: Option<&str>,
+) -> Result<(PrinterTlsMode, String), IppError> {
+    let actual = cert_sha256_hex(leaf_cert_der);
+    match pinned_sha256
+        .map(normalize_cert_fingerprint)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expected) => {
+            if actual == expected {
+                Ok((PrinterTlsMode::IppsPinned, actual))
+            } else {
+                Err(IppError::CertPinMismatch { expected, actual })
+            }
+        }
+        None => Ok((PrinterTlsMode::IppsUnpinned, actual)),
+    }
+}
+
+/// Derives the expected [`PrinterTlsMode`] from a printer URI and optional pin before connecting.
+pub fn determine_printer_tls_mode(
+    printer_uri: &str,
+    pinned_sha256: Option<&str>,
+) -> PrinterTlsMode {
+    let lower = printer_uri.trim().to_ascii_lowercase();
+    if lower.starts_with("ipps://") || lower.starts_with("https://") {
+        if pinned_sha256.is_some_and(|p| !normalize_cert_fingerprint(p).is_empty()) {
+            PrinterTlsMode::IppsPinned
+        } else {
+            PrinterTlsMode::IppsUnpinned
+        }
+    } else {
+        PrinterTlsMode::IppPlaintext
+    }
+}
+
 /// Errors produced by IPP URI resolution, protocol encoding/decoding, or HTTP transport.
 #[derive(Debug, Error)]
 pub enum IppError {
@@ -100,6 +185,11 @@ pub enum IppError {
 
     #[error("invalid IPP printer URI '{uri}': {reason}")]
     InvalidUri { uri: String, reason: String },
+
+    #[error(
+        "printer TLS certificate changed (pinned SHA-256 '{expected}', got '{actual}'); refusing to print or downgrade"
+    )]
+    CertPinMismatch { expected: String, actual: String },
 
     #[error("IPP HTTP transport failed: {0}")]
     Http(#[from] reqwest::Error),
@@ -190,6 +280,8 @@ pub struct PrintJobResult {
     pub bytes_sent: usize,
     /// True if the document travelled to the printer over TLS (`ipps://`).
     pub encrypted: bool,
+    /// Verified transport security mode used for this job.
+    pub tls_mode: PrinterTlsMode,
     /// SHA-256 (hex) of the printer's TLS certificate, when `encrypted`.
     pub printer_cert_sha256: Option<String>,
     /// True if the kiosk rendered the image to PWG Raster in RAM before sending.
@@ -247,6 +339,12 @@ pub struct PrintPlan {
     pub secure_endpoint: Option<(String, String)>,
     /// Set if the printer accepts `image/pwg-raster` at a usable resolution and colour.
     pub raster: Option<RasterCaps>,
+    /// Optional TOFU-pinned leaf TLS certificate SHA-256 hex (normalized lowercase).
+    pub pinned_cert_sha256: Option<String>,
+    /// Leaf TLS certificate SHA-256 hex observed during probing (for TOFU setup).
+    pub observed_cert_sha256: Option<String>,
+    /// Verified or expected transport mode for the printer link.
+    pub tls_mode: PrinterTlsMode,
 }
 
 fn is_allowed_mock_loopback_host(host: &str) -> bool {
@@ -845,6 +943,9 @@ pub fn extract_print_plan(resp: &IppResponse, printer_uri: &str, allow_local_moc
     PrintPlan {
         secure_endpoint,
         raster,
+        pinned_cert_sha256: None,
+        observed_cert_sha256: None,
+        tls_mode: determine_printer_tls_mode(printer_uri, None),
     }
 }
 
@@ -872,7 +973,7 @@ pub async fn probe_printer_capabilities(
     printer_uri: &str,
     allow_local_mock_ipp: bool,
 ) -> Result<(PrinterInfo, PrinterCapabilities), IppError> {
-    probe_printer_full(http, printer_uri, allow_local_mock_ipp)
+    probe_printer_full(http, printer_uri, allow_local_mock_ipp, None)
         .await
         .map(|(info, caps, _)| (info, caps))
 }
@@ -884,7 +985,18 @@ pub async fn probe_printer_with_plan(
     printer_uri: &str,
     allow_local_mock_ipp: bool,
 ) -> Result<(PrinterInfo, PrintPlan), IppError> {
-    probe_printer_full(http, printer_uri, allow_local_mock_ipp)
+    probe_printer_with_plan_pinned(http, printer_uri, allow_local_mock_ipp, None).await
+}
+
+/// Probes the printer and enforces an optional TOFU-pinned leaf TLS certificate SHA-256
+/// fingerprint when connecting over `ipps://`.
+pub async fn probe_printer_with_plan_pinned(
+    http: &reqwest::Client,
+    printer_uri: &str,
+    allow_local_mock_ipp: bool,
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(PrinterInfo, PrintPlan), IppError> {
+    probe_printer_full(http, printer_uri, allow_local_mock_ipp, pinned_cert_sha256)
         .await
         .map(|(info, _, plan)| (info, plan))
 }
@@ -893,31 +1005,37 @@ async fn probe_printer_full(
     _http: &reqwest::Client,
     printer_uri: &str,
     allow_local_mock_ipp: bool,
+    pinned_cert_sha256: Option<&str>,
 ) -> Result<(PrinterInfo, PrinterCapabilities, PrintPlan), IppError> {
     let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
     let request_body = encode_get_printer_attributes(&canonical_ipp_uri, 1);
+    let normalized_pin = pinned_cert_sha256
+        .map(normalize_cert_fingerprint)
+        .filter(|s| !s.is_empty());
 
-    let resp_bytes: Vec<u8> = if cfg!(windows) && http_url.starts_with("https://") {
-        // ipps:// probes use the same OS TLS stack as printing (printers' old TLS suites).
-        probe_over_tls(&http_url, &request_body).await?
-    } else {
-        let ipp_http = get_ipp_client()?;
-        let resp = ipp_http
-            .post(&http_url)
-            .header("Content-Type", "application/ipp")
-            .timeout(Duration::from_secs(5))
-            .body(request_body)
-            .send()
-            .await?;
+    let (resp_bytes, observed_tls): (Vec<u8>, Option<(PrinterTlsMode, String)>) =
+        if cfg!(windows) && http_url.starts_with("https://") {
+            // ipps:// probes use the same OS TLS stack as printing (printers' old TLS suites)
+            // and enforce the TOFU certificate pin before parsing any printer reply.
+            probe_over_tls(&http_url, &request_body, normalized_pin.as_deref()).await?
+        } else {
+            let ipp_http = get_ipp_client()?;
+            let resp = ipp_http
+                .post(&http_url)
+                .header("Content-Type", "application/ipp")
+                .timeout(Duration::from_secs(5))
+                .body(request_body)
+                .send()
+                .await?;
 
-        if !resp.status().is_success() {
-            return Err(IppError::Protocol(format!(
-                "IPP Get-Printer-Attributes HTTP status {}",
-                resp.status()
-            )));
-        }
-        resp.bytes().await?.to_vec()
-    };
+            if !resp.status().is_success() {
+                return Err(IppError::Protocol(format!(
+                    "IPP Get-Printer-Attributes HTTP status {}",
+                    resp.status()
+                )));
+            }
+            (resp.bytes().await?.to_vec(), None)
+        };
     let ipp_resp = parse_ipp_response(&resp_bytes)?;
 
     if ipp_resp.status_code > 0x00FF {
@@ -938,7 +1056,14 @@ async fn probe_printer_full(
     let supported_formats = string_list_attr(&ipp_resp, "document-format-supported");
     let class = classify_printer(&ipp_resp);
     let capabilities = extract_capabilities(&ipp_resp);
-    let plan = extract_print_plan(&ipp_resp, printer_uri, allow_local_mock_ipp);
+    let mut plan = extract_print_plan(&ipp_resp, printer_uri, allow_local_mock_ipp);
+    plan.pinned_cert_sha256 = normalized_pin.clone();
+    if let Some((mode, fp)) = observed_tls {
+        plan.tls_mode = mode;
+        plan.observed_cert_sha256 = Some(fp);
+    } else {
+        plan.tls_mode = determine_printer_tls_mode(&canonical_ipp_uri, normalized_pin.as_deref());
+    }
 
     let info = PrinterInfo {
         name,
@@ -1358,18 +1483,21 @@ async fn send_ipp_print_job_http_direct(
     .await
 }
 
-/// Opens a TLS connection to a printer using the OS TLS stack (Windows SChannel).
+/// Opens a TLS connection to a printer using the OS TLS stack (Windows SChannel)
+/// with Trust-On-First-Use (TOFU) SHA-256 leaf certificate pinning.
 ///
-/// Printers ship self-signed certificates, so the certificate is not checked against a CA:
-/// this protects the document from passive eavesdropping on the network, not from an active
-/// attacker impersonating the printer. The certificate's SHA-256 is returned for display.
+/// Printers frequently ship self-signed certificates, so CA validation is bypassed at the
+/// SChannel layer only after we immediately read the leaf certificate DER and verify it via
+/// [`verify_cert_pin`]:
+/// - If a pin is configured and mismatches, the connection is aborted before any document
+///   byte is sent (`IppError::CertPinMismatch`).
+/// - If no readable leaf certificate is presented, the connection fails closed.
 #[cfg(windows)]
 async fn connect_printer_tls(
     connect_host: &str,
     port: u16,
-) -> Result<(tokio_native_tls::TlsStream<TcpStream>, Option<String>), IppError> {
-    use sha2::{Digest, Sha256};
-
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(tokio_native_tls::TlsStream<TcpStream>, PrinterTlsMode, String), IppError> {
     let attempt = async {
         let tcp = TcpStream::connect((connect_host, port))
             .await
@@ -1384,14 +1512,15 @@ async fn connect_printer_tls(
             .connect(connect_host, tcp)
             .await
             .map_err(|e| IppError::Protocol(format!("IPP TLS handshake failed: {e}")))?;
-        let fingerprint = tls
+        let cert_der = tls
             .get_ref()
             .peer_certificate()
-            .ok()
-            .flatten()
-            .and_then(|cert| cert.to_der().ok())
-            .map(|der| hex::encode(Sha256::digest(&der)));
-        Ok((tls, fingerprint))
+            .map_err(|e| IppError::Protocol(format!("failed to inspect printer TLS certificate: {e}")))?
+            .ok_or_else(|| IppError::Protocol("printer did not present a TLS certificate".to_string()))?
+            .to_der()
+            .map_err(|e| IppError::Protocol(format!("failed to encode printer TLS certificate: {e}")))?;
+        let (tls_mode, fingerprint) = verify_cert_pin(&cert_der, pinned_cert_sha256)?;
+        Ok((tls, tls_mode, fingerprint))
     };
     tokio::time::timeout(PRINTER_TLS_CONNECT_TIMEOUT, attempt)
         .await
@@ -1490,6 +1619,7 @@ pub async fn print_locked_buffer_with_plan_and_timeouts(
     };
 
     let mut encrypted = false;
+    let mut tls_mode = PrinterTlsMode::IppPlaintext;
     let mut printer_cert_sha256 = None;
     // Outer Some = sent over this transport; inner Option = printer reply (None = no reply).
     let mut outcome: Option<Option<Vec<u8>>> = None;
@@ -1503,14 +1633,29 @@ pub async fn print_locked_buffer_with_plan_and_timeouts(
             options.clone(),
         ));
         let target = build_ipp_request_target(&tls_url, header.len() + doc.len())?;
-        match send_over_tls(&target, &header, doc, Some(timeouts)).await {
-            Ok((reply, fingerprint)) => {
+        match send_over_tls(
+            &target,
+            &header,
+            doc,
+            Some(timeouts),
+            plan.pinned_cert_sha256.as_deref(),
+        )
+        .await
+        {
+            Ok((reply, mode, fingerprint)) => {
                 encrypted = true;
+                tls_mode = mode;
                 printer_cert_sha256 = fingerprint;
                 bytes_sent = header.len() + doc.len();
                 outcome = Some(reply);
             }
-            // Fallback only for an advertised endpoint, and only if nothing was sent yet.
+            // Never downgrade on a certificate pin mismatch, even for an advertised endpoint.
+            Err(TlsSendError::NotConnected(e @ IppError::CertPinMismatch { .. })) => {
+                header.zeroize();
+                return Err(e);
+            }
+            // Fallback only for an advertised endpoint on a plain ipp:// URI, and only before
+            // any document byte leaves the kiosk. Explicit ipps:// never falls back.
             Err(TlsSendError::NotConnected(_)) if !explicit_tls => {}
             Err(TlsSendError::NotConnected(e)) | Err(TlsSendError::Exchange(e)) => {
                 header.zeroize();
@@ -1546,6 +1691,7 @@ pub async fn print_locked_buffer_with_plan_and_timeouts(
             copies: HARDCODED_COPIES,
             bytes_sent,
             encrypted,
+            tls_mode,
             printer_cert_sha256,
             rendered_raster,
             raster_pinned,
@@ -1576,6 +1722,7 @@ pub async fn print_locked_buffer_with_plan_and_timeouts(
         copies: HARDCODED_COPIES,
         bytes_sent,
         encrypted,
+        tls_mode,
         printer_cert_sha256,
         rendered_raster,
         raster_pinned,
@@ -1584,12 +1731,16 @@ pub async fn print_locked_buffer_with_plan_and_timeouts(
 }
 
 /// Sends a `Get-Printer-Attributes` request over TLS (Windows) with a 5-second budget.
-async fn probe_over_tls(http_url: &str, request_body: &[u8]) -> Result<Vec<u8>, IppError> {
+async fn probe_over_tls(
+    http_url: &str,
+    request_body: &[u8],
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(Vec<u8>, Option<(PrinterTlsMode, String)>), IppError> {
     let target = build_ipp_request_target(http_url, request_body.len())?;
     let attempt = async {
-        match send_over_tls(&target, request_body, &[], None).await {
-            Ok((Some(body), _)) => Ok(body),
-            Ok((None, _)) => Err(IppError::Protocol("printer did not reply".to_string())),
+        match send_over_tls(&target, request_body, &[], None, pinned_cert_sha256).await {
+            Ok((Some(body), mode, fp)) => Ok((body, fp.map(|f| (mode, f)))),
+            Ok((None, _, _)) => Err(IppError::Protocol("printer did not reply".to_string())),
             Err(TlsSendError::NotConnected(e)) | Err(TlsSendError::Exchange(e)) => Err(e),
         }
     };
@@ -1615,10 +1766,12 @@ async fn send_over_tls(
     ipp_header: &[u8],
     doc: &[u8],
     timeouts: Option<PrintTimeouts>,
-) -> Result<(Option<Vec<u8>>, Option<String>), TlsSendError> {
-    let (mut stream, fingerprint) = connect_printer_tls(&target.connect_host, target.port)
-        .await
-        .map_err(TlsSendError::NotConnected)?;
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(Option<Vec<u8>>, PrinterTlsMode, Option<String>), TlsSendError> {
+    let (mut stream, tls_mode, fingerprint) =
+        connect_printer_tls(&target.connect_host, target.port, pinned_cert_sha256)
+            .await
+            .map_err(TlsSendError::NotConnected)?;
     let total = timeouts.map(|t| t.total).unwrap_or(PRINT_JOB_TIMEOUT);
     let reply_waits = timeouts.map(|t| (t.reply_wait, t.reply_wait_after_close));
     let reply = ipp_exchange(
@@ -1631,7 +1784,7 @@ async fn send_over_tls(
     )
     .await
     .map_err(TlsSendError::Exchange)?;
-    Ok((reply, fingerprint))
+    Ok((reply, tls_mode, Some(fingerprint)))
 }
 
 /// The kiosk ships for Windows; other builds have no printer TLS stack (rustls refuses the
@@ -1642,9 +1795,10 @@ async fn send_over_tls(
     _ipp_header: &[u8],
     _doc: &[u8],
     _timeouts: Option<PrintTimeouts>,
-) -> Result<(Option<Vec<u8>>, Option<String>), TlsSendError> {
+    _pinned_cert_sha256: Option<&str>,
+) -> Result<(Option<Vec<u8>>, PrinterTlsMode, Option<String>), TlsSendError> {
     Err(TlsSendError::NotConnected(IppError::Protocol(
-        "encrypted printer connections (ipps://) need the Windows build".to_string(),
+        "encrypted printer connections (ipps://) require TLS support (Windows build)".to_string(),
     )))
 }
 

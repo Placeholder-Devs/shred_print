@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 use zeroize::Zeroizing;
 
+use zerotrace_core::ipp::PrinterTlsMode;
 use zerotrace_core::types::{PrinterClass, PrinterInfo, WipeTelemetry};
 use zerotrace_core::ws_client::{build_kiosk_ws_url, KioskWsClient, RelayedKey, WsError};
 
@@ -432,4 +433,41 @@ async fn send_wipe_attestation_surfaces_immediate_server_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, WsError::ServerError(code) if code == "session_not_printable"));
+}
+
+#[tokio::test]
+async fn send_kiosk_pubkey_with_tls_serializes_mode_and_omits_when_none() {
+    let pk_b64 = B64_STANDARD.encode([0x11u8; 32]);
+    let (ws_url, _) = spawn_mock_ws(move |mut ws| async move {
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            let txt = match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected text frame, got {other:?}"),
+            };
+            received.push(serde_json::from_str::<Value>(&txt).unwrap());
+        }
+        assert_eq!(received[0]["printer_tls_mode"], "ipps_pinned");
+        assert_eq!(received[1]["printer_tls_mode"], "ipps_unpinned");
+        assert_eq!(received[2]["printer_tls_mode"], "ipp_plaintext");
+        assert!(received[3].get("printer_tls_mode").is_none());
+    })
+    .await;
+
+    let mut client = KioskWsClient::connect(&ws_url, "tok-1").await.unwrap();
+    let printer = sample_printer("HP LaserJet");
+    client
+        .send_kiosk_pubkey_with_tls(&pk_b64, &printer, Some(PrinterTlsMode::IppsPinned))
+        .await
+        .unwrap();
+    client
+        .send_kiosk_pubkey_with_tls(&pk_b64, &printer, Some(PrinterTlsMode::IppsUnpinned))
+        .await
+        .unwrap();
+    client
+        .send_kiosk_pubkey_with_tls(&pk_b64, &printer, Some(PrinterTlsMode::IppPlaintext))
+        .await
+        .unwrap();
+    client.send_kiosk_pubkey(&pk_b64, &printer).await.unwrap();
+    client.close().await.unwrap();
 }

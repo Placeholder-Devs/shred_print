@@ -1,23 +1,172 @@
-//! Encrypted printer link (Windows SChannel client) against a loopback TLS 1.2 mock printer.
+//! Encrypted printer link tests:
+//! - Cross-platform TOFU SHA-256 certificate pinning and no-downgrade checks (Linux + Windows).
+//! - Windows SChannel client against a loopback TLS 1.2 mock printer (`#[cfg(windows)]`).
 //!
 //! The real HP Ink Tank Wireless 410 printed over TLS but never sent the `Print-Job` reply.
 //! These tests check that the kiosk then finishes as "sent, not confirmed" instead of failing,
 //! and that a reply arriving after the kiosk half-closes can still be read through TLS.
 //! The mock's certificate is generated in memory for each run (nothing on disk).
-#![cfg(windows)]
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 use zerotrace_core::ipp::{
-    print_locked_buffer_with_plan_and_timeouts, PrintOptions, PrintPlan, PrintTimeouts,
+    cert_sha256_hex, determine_printer_tls_mode, normalize_cert_fingerprint,
+    print_locked_buffer_with_plan_and_timeouts, verify_cert_pin, IppError, PrintOptions,
+    PrintPlan, PrintTimeouts, PrinterTlsMode,
 };
 use zerotrace_core::LockedBuffer;
+
+#[test]
+fn verify_cert_pin_matches_normalizes_and_rejects_mismatch() {
+    let fake_der = b"DER-encoded-mock-printer-leaf-cert-v1";
+    let expected_hex = hex::encode(Sha256::digest(fake_der));
+    assert_eq!(cert_sha256_hex(fake_der), expected_hex);
+
+    // Unpinned first-use returns IppsUnpinned + computed lowercase hex fingerprint.
+    let (mode, fp) = verify_cert_pin(fake_der, None).expect("unpinned allowed");
+    assert_eq!(mode, PrinterTlsMode::IppsUnpinned);
+    assert_eq!(fp, expected_hex);
+
+    let (mode_blank, fp_blank) = verify_cert_pin(fake_der, Some("   ")).expect("blank pin unpinned");
+    assert_eq!(mode_blank, PrinterTlsMode::IppsUnpinned);
+    assert_eq!(fp_blank, expected_hex);
+
+    // Exact match returns IppsPinned.
+    let (mode_pinned, fp_pinned) =
+        verify_cert_pin(fake_der, Some(&expected_hex)).expect("exact pin matches");
+    assert_eq!(mode_pinned, PrinterTlsMode::IppsPinned);
+    assert_eq!(fp_pinned, expected_hex);
+
+    // Uppercase + colon + whitespace formatting is normalized before comparing.
+    let formatted_pin = expected_hex
+        .to_ascii_uppercase()
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join(":");
+    let formatted_with_ws = format!("  {formatted_pin}\n");
+    assert_eq!(normalize_cert_fingerprint(&formatted_with_ws), expected_hex);
+    let (mode_norm, _) =
+        verify_cert_pin(fake_der, Some(&formatted_with_ws)).expect("normalized pin matches");
+    assert_eq!(mode_norm, PrinterTlsMode::IppsPinned);
+
+    // Mismatched certificate hard-fails (CertPinMismatch).
+    let wrong_der = b"DER-encoded-attacker-cert-v2";
+    let wrong_hex = cert_sha256_hex(wrong_der);
+    let err = verify_cert_pin(wrong_der, Some(&expected_hex)).expect_err("mismatch must fail");
+    match err {
+        IppError::CertPinMismatch { expected, actual } => {
+            assert_eq!(expected, expected_hex);
+            assert_eq!(actual, wrong_hex);
+        }
+        other => panic!("expected CertPinMismatch, got {other:?}"),
+    }
+
+    // Malformed pin string fails closed.
+    assert!(matches!(
+        verify_cert_pin(fake_der, Some("not-a-valid-sha256")),
+        Err(IppError::CertPinMismatch { .. })
+    ));
+}
+
+#[test]
+fn printer_tls_mode_wire_strings_and_uri_classification() {
+    assert_eq!(PrinterTlsMode::IppsPinned.as_wire_str(), "ipps_pinned");
+    assert_eq!(PrinterTlsMode::IppsUnpinned.as_wire_str(), "ipps_unpinned");
+    assert_eq!(PrinterTlsMode::IppPlaintext.as_wire_str(), "ipp_plaintext");
+
+    assert_eq!(
+        determine_printer_tls_mode("ipps://192.168.1.50/ipp/print", Some("abcd")),
+        PrinterTlsMode::IppsPinned
+    );
+    assert_eq!(
+        determine_printer_tls_mode("ipps://192.168.1.50/ipp/print", None),
+        PrinterTlsMode::IppsUnpinned
+    );
+    assert_eq!(
+        determine_printer_tls_mode("ipps://192.168.1.50/ipp/print", Some("  ")),
+        PrinterTlsMode::IppsUnpinned
+    );
+    assert_eq!(
+        determine_printer_tls_mode("ipp://192.168.1.50/ipp/print", Some("abcd")),
+        PrinterTlsMode::IppPlaintext
+    );
+}
+
+#[tokio::test]
+async fn explicit_ipps_does_not_downgrade_to_plaintext_ipp_listener() {
+    // Bind a plain TCP/HTTP listener on loopback: if ipps:// silently downgraded to ipp://,
+    // this listener would receive the plaintext document bytes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let doc_bytes = b"%PDF-1.4\nSECRET-NEVER-DOWNGRADE\n%%EOF\n";
+
+    let server = tokio::spawn(async move {
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            listener.accept(),
+        )
+        .await;
+        if let Ok(Ok((mut sock, _))) = accepted {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                sock.read_to_end(&mut buf),
+            )
+            .await;
+            buf
+        } else {
+            Vec::new()
+        }
+    });
+
+    let doc = LockedBuffer::from_slice_best_effort(doc_bytes);
+    let http = reqwest::Client::new();
+    let err = print_locked_buffer_with_plan_and_timeouts(
+        &http,
+        &format!("ipps://127.0.0.1:{port}/ipp/print"),
+        &doc,
+        true,
+        PrintOptions::default(),
+        &PrintPlan::default(),
+        PrintTimeouts {
+            total: std::time::Duration::from_secs(5),
+            reply_wait: std::time::Duration::from_millis(200),
+            reply_wait_after_close: std::time::Duration::from_millis(200),
+        },
+    )
+    .await
+    .expect_err("explicit ipps:// must fail rather than downgrade to plaintext ipp://");
+
+    let received = server.await.expect("server task");
+    assert!(
+        !received.windows(b"SECRET-NEVER-DOWNGRADE".len()).any(|w| w == b"SECRET-NEVER-DOWNGRADE"),
+        "plaintext document must never be sent over a downgraded connection"
+    );
+    assert!(
+        !received.starts_with(b"POST "),
+        "must never send plaintext HTTP POST when ipps:// fails"
+    );
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("tls")
+            || err.to_string().to_ascii_lowercase().contains("ipps"),
+        "error should clearly indicate TLS/ipps failure, got: {err}"
+    );
+}
+
+#[cfg(windows)]
+mod windows_tls_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
 fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
@@ -263,4 +412,51 @@ async fn tls_reply_after_half_close_is_still_read() {
     assert!(res.encrypted);
     assert!(res.printer_confirmed, "late reply through TLS is accepted");
     assert_eq!(res.job_id, Some(5));
+}
+
+#[tokio::test]
+async fn tls_printer_pin_match_and_mismatch() {
+    let (port, cert_sha256, handle) = spawn_tls_printer(Mode::Reply).await;
+    let doc = LockedBuffer::from_slice_best_effort(b"%PDF-1.4\n%%EOF\n");
+    let http = reqwest::Client::new();
+
+    // Matching pin succeeds with IppsPinned.
+    let pinned_plan = PrintPlan {
+        pinned_cert_sha256: Some(cert_sha256.clone()),
+        ..PrintPlan::default()
+    };
+    let res = print_locked_buffer_with_plan_and_timeouts(
+        &http,
+        &format!("ipps://127.0.0.1:{port}/ipp/print"),
+        &doc,
+        true,
+        PrintOptions::default(),
+        &pinned_plan,
+        short_timeouts(),
+    )
+    .await
+    .expect("matching pin succeeds");
+    handle.await.expect("server");
+    assert_eq!(res.tls_mode, PrinterTlsMode::IppsPinned);
+    assert_eq!(res.printer_cert_sha256.as_deref(), Some(cert_sha256.as_str()));
+
+    // Mismatched pin hard-fails before sending the document.
+    let (port2, _, _handle2) = spawn_tls_printer(Mode::Reply).await;
+    let wrong_plan = PrintPlan {
+        pinned_cert_sha256: Some("0".repeat(64)),
+        ..PrintPlan::default()
+    };
+    let err = print_locked_buffer_with_plan_and_timeouts(
+        &http,
+        &format!("ipps://127.0.0.1:{port2}/ipp/print"),
+        &doc,
+        true,
+        PrintOptions::default(),
+        &wrong_plan,
+        short_timeouts(),
+    )
+    .await
+    .expect_err("mismatched pin must fail");
+    assert!(matches!(err, IppError::CertPinMismatch { .. }));
+}
 }

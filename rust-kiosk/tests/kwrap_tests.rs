@@ -1,10 +1,12 @@
 //! KWRAP-v1 interop tests against `docs/kwrap_test_vector.json`, which is generated
 //! by an independent implementation (Python `cryptography`, scripts/gen_kwrap_vector.py).
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use serde::Deserialize;
 use zerotrace_core::{
-    decrypt_envelope, verify_all_zero_volatile, verify_wiped, wrap_k_doc, wrap_k_doc_with,
-    KioskKeypair, KwrapError, KWRAP_BLOB_LEN,
+    decrypt_envelope, derive_sas, verify_all_zero_volatile, verify_wiped, wrap_k_doc,
+    wrap_k_doc_with, KioskKeypair, KwrapError, KWRAP_BLOB_LEN,
 };
 
 #[derive(Debug, Deserialize)]
@@ -30,12 +32,27 @@ struct Day1Vector {
     envelope_hex: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct SasVector {
+    scheme: String,
+    domain_separator: String,
+    alphabet: String,
+    session_id: String,
+    pk_kiosk_hex: String,
+    pk_kiosk_b64: String,
+    sas: String,
+}
+
 fn kwrap_vector() -> KwrapVector {
     serde_json::from_str(include_str!("../../docs/kwrap_test_vector.json")).expect("valid kwrap vector")
 }
 
 fn day1_vector() -> Day1Vector {
     serde_json::from_str(include_str!("../../docs/test_vector.json")).expect("valid day-1 vector")
+}
+
+fn sas_vector() -> SasVector {
+    serde_json::from_str(include_str!("../../docs/sas_test_vector.json")).expect("valid sas vector")
 }
 
 fn arr<const N: usize>(hex_str: &str) -> [u8; N] {
@@ -158,4 +175,48 @@ fn kwrap_random_round_trip_with_fresh_keys() {
     assert_ne!(a, b, "fresh sender key + nonce per wrap");
     assert_eq!(kp.unwrap_k_doc(&a, "sess-rt").unwrap().as_slice(), &k_doc);
     assert_eq!(kp.unwrap_k_doc(&b, "sess-rt").unwrap().as_slice(), &k_doc);
+}
+
+#[test]
+fn sas_matches_kwrap_vector_and_validates_properties() {
+    let tv = kwrap_vector();
+    let sv = sas_vector();
+    assert_eq!(sv.scheme, "SAS-v1");
+    assert_eq!(sv.domain_separator, "shredprint/sas/v1|");
+    assert_eq!(sv.session_id, tv.session_id);
+    assert_eq!(sv.pk_kiosk_b64, tv.pk_kiosk_b64);
+
+    let pk_bytes: [u8; 32] = B64
+        .decode(&sv.pk_kiosk_b64)
+        .expect("base64 pk_kiosk")
+        .try_into()
+        .expect("32-byte pk_kiosk");
+    assert_eq!(hex::encode(pk_bytes), sv.pk_kiosk_hex);
+
+    let sas = derive_sas(&sv.session_id, &pk_bytes);
+    assert_eq!(sas, sv.sas);
+    assert_eq!(derive_sas(&sv.session_id, &pk_bytes), sas, "deterministic");
+
+    // KioskKeypair convenience method agrees with derive_sas.
+    let kp = KioskKeypair::from_secret_bytes(&arr::<32>(&tv.kiosk_sk_hex));
+    assert_eq!(kp.sas(&sv.session_id), sas);
+
+    // Format check: XXX-XXX using strictly Crockford Base32 (no I, L, O, U).
+    assert_eq!(sas.len(), 7);
+    assert_eq!(sas.as_bytes()[3], b'-');
+    for (idx, ch) in sas.chars().enumerate() {
+        if idx == 3 {
+            continue;
+        }
+        assert!(
+            sv.alphabet.contains(ch),
+            "SAS char '{ch}' is not in Crockford Base32 alphabet"
+        );
+    }
+
+    // Sensitivity to session_id and pk_kiosk.
+    assert_ne!(derive_sas("sess-kwrap-test-0002", &pk_bytes), sas);
+    let mut flipped_pk = pk_bytes;
+    flipped_pk[0] ^= 0x01;
+    assert_ne!(derive_sas(&sv.session_id, &flipped_pk), sas);
 }

@@ -439,3 +439,79 @@ def test_cognito_non_owner_token_rejected_and_kiosk_pairs_as_itself(cognito_env)
     assert res["statusCode"] == 200
     meta = ddb.get_item(TableName=TABLE, Key={"pk": {"S": "SESSION#sess-1"}, "sk": {"S": "META"}})["Item"]
     assert meta["paired_kiosk_id"]["S"] == "kiosk-sub"
+
+
+@pytest.mark.parametrize("tls_mode", ["ipps_pinned", "ipps_unpinned", "ipp_plaintext"])
+def test_kiosk_pubkey_forwards_valid_printer_tls_mode(ws_env, tls_mode):
+    ddb, mgmt_mock = ws_env
+    _seed_session(ddb)
+    _connect_owner()
+    _connect_kiosk()
+    _pair()
+    mgmt_mock.post_to_connection.reset_mock()
+
+    res = _call(
+        "kiosk-pubkey",
+        "conn-kiosk",
+        {
+            "action": "kiosk-pubkey",
+            "pk_kiosk_b64": KWRAP_VECTOR["pk_kiosk_b64"],
+            "printer_class": "Direct RAM-Only IPP",
+            "printer_name": "HP M404",
+            "printer_tls_mode": tls_mode,
+        },
+    )
+    assert res["statusCode"] == 200
+    target, payload = _last_push(mgmt_mock)
+    assert target == "conn-owner"
+    assert payload["event"] == "kiosk.pubkey"
+    assert payload["printer_tls_mode"] == tls_mode
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+def test_kiosk_pubkey_omits_printer_tls_mode_when_absent_or_none(ws_env, omitted):
+    ddb, mgmt_mock = ws_env
+    _seed_session(ddb)
+    _connect_owner()
+    _connect_kiosk()
+    _pair()
+    mgmt_mock.post_to_connection.reset_mock()
+
+    msg = {
+        "action": "kiosk-pubkey",
+        "pk_kiosk_b64": KWRAP_VECTOR["pk_kiosk_b64"],
+        "printer_class": "Direct RAM-Only IPP",
+        "printer_name": "HP M404",
+    }
+    if omitted:
+        msg["printer_tls_mode"] = None
+
+    res = _call("kiosk-pubkey", "conn-kiosk", msg)
+    assert res["statusCode"] == 200
+    target, payload = _last_push(mgmt_mock)
+    assert target == "conn-owner"
+    assert "printer_tls_mode" not in payload
+
+
+@pytest.mark.parametrize("bad_mode", ["", "tls", "ipps", "ipp_plain", 123, True, ["ipps_pinned"]])
+def test_kiosk_pubkey_rejects_invalid_printer_tls_mode(ws_env, bad_mode):
+    ddb, mgmt_mock = ws_env
+    _seed_session(ddb)
+    _connect_owner()
+    _connect_kiosk()
+    _pair()
+    mgmt_mock.post_to_connection.reset_mock()
+
+    res = _call(
+        "kiosk-pubkey",
+        "conn-kiosk",
+        {
+            "action": "kiosk-pubkey",
+            "pk_kiosk_b64": KWRAP_VECTOR["pk_kiosk_b64"],
+            "printer_class": "Direct RAM-Only IPP",
+            "printer_tls_mode": bad_mode,
+        },
+    )
+    assert res["statusCode"] == 400
+    assert json.loads(res["body"])["error"] == "invalid_printer_tls_mode"
+    assert mgmt_mock.post_to_connection.call_count == 0

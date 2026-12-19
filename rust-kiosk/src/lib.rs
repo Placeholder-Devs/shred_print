@@ -35,8 +35,8 @@ pub use crypto::{
     decrypt_envelope, CryptoError, AES_256_KEY_LEN, GCM_NONCE_LEN, GCM_TAG_LEN, MIN_ENVELOPE_LEN,
 };
 pub use kwrap::{
-    wrap_k_doc, wrap_k_doc_with, KioskKeypair, KwrapError, KWRAP_BLOB_LEN, KWRAP_INFO,
-    KWRAP_VERSION, K_DOC_LEN, X25519_KEY_LEN,
+    derive_sas, wrap_k_doc, wrap_k_doc_with, KioskKeypair, KwrapError, KWRAP_BLOB_LEN, KWRAP_INFO,
+    KWRAP_VERSION, K_DOC_LEN, SAS_DOMAIN, X25519_KEY_LEN,
 };
 pub use locked_mem::{
     check_memlock_limit, get_memlock_limit, page_size, LockedBuffer, LockedMemError,

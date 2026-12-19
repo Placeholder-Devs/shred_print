@@ -106,6 +106,12 @@
     <string name="approve_body">A kiosk wants to print your document once.</string>
     <string name="approve_printer">Printer: %1$s</string>
     <string name="approve_class">Type: %1$s</string>
+    <string name="approve_tls_ipps_pinned">Printer link: Encrypted (TLS pinned)</string>
+    <string name="approve_tls_ipps_unpinned">Printer link: Encrypted (unpinned)</string>
+    <string name="approve_tls_ipp_plaintext">Warning: Unencrypted local printer link (IPP)</string>
+    <string name="approve_tls_unknown">Printer link: Not reported by kiosk</string>
+    <string name="approve_sas_label">Match this code on kiosk screen:</string>
+    <string name="approve_sas_unavailable">Invalid kiosk key — do not approve</string>
     <string name="checking_location">Checking your location…</string>
     <string name="requesting_location">Asking for location permission…</string>
     <string name="btn_approve">Approve</string>

@@ -438,6 +438,7 @@ mod tests {
         let cfg = GuiConfig {
             shop_name: "Counter 2 · Metro Xerox".to_owned(),
             printer_uri: "ipp://192.168.1.50/ipp/print".to_owned(),
+            pinned_printer_cert_sha256: None,
             text_size_pct: 140,
             motion_enabled: false,
             demo_mode: true,

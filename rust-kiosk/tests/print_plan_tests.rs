@@ -197,6 +197,7 @@ async fn image_is_rendered_to_pwg_raster_when_printer_supports_it() {
             sgray_8: true,
             page: PageSize::A4,
         }),
+        ..PrintPlan::default()
     };
     let doc = LockedBuffer::from_slice_best_effort(TRANSPARENT_BLACK_SQUARE_PNG);
     let http = reqwest::Client::new();
@@ -237,6 +238,7 @@ async fn non_image_document_is_sent_unchanged_even_with_raster_plan() {
             sgray_8: false,
             page: PageSize::A4,
         }),
+        ..PrintPlan::default()
     };
     let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
     let doc = LockedBuffer::from_slice_best_effort(pdf);
@@ -262,6 +264,7 @@ async fn advertised_tls_endpoint_that_cannot_connect_falls_back_to_plain() {
             format!("ipps://127.0.0.1:{dead}/ipp/print"),
         )),
         raster: None,
+        ..PrintPlan::default()
     };
     let doc = LockedBuffer::from_slice_best_effort(b"%PDF-1.4\n%%EOF\n");
     let http = reqwest::Client::new();

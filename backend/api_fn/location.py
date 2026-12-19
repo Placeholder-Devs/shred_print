@@ -1,20 +1,24 @@
-"""Location check for the Approve 1 Print modal (README §3, §4c).
+"""Location geofence lookup & legacy server-side check (README §3, §4c).
 
-POST /v1/sessions/{session_id}/location  {"lat": .., "lng": ..}
-  -> {"status": "VERIFIED" | "TOO_FAR" | "UNVERIFIED", "distance_m": 140}
+Preferred privacy-preserving endpoints (on-device geofencing, zero user GPS sent to AWS):
+  GET /v1/kiosks/{kiosk_id}/geofence
+  GET /v1/sessions/{session_id}/geofence
+    -> {"status": "FOUND", "kiosk_id": "...", "lat": .., "lng": .., "radius_m": .., "location_source": "SELF_REPORTED"}
+    -> {"status": "UNVERIFIED"}
+
+Legacy deprecated endpoint (kept for backward compatibility):
+  POST /v1/sessions/{session_id}/location  {"lat": .., "lng": ..}
+    -> {"status": "VERIFIED" | "TOO_FAR" | "UNVERIFIED", "distance_m": 140}
 
 Each kiosk is registered once as a circular geofence (default radius 200 m) in
 the stack's Amazon Location Service geofence collection, with the geofence ID =
-the kiosk's Cognito sub (scripts/register_kiosk_location.py). The phone sends
-its GPS fix; we compare it with the geofence of the kiosk paired to this
-session.
+the kiosk's Cognito sub (scripts/register_kiosk_location.py).
 
 It is information for the owner, never a gate: anything missing or failing
 (no paired kiosk, kiosk not registered, Location Service error) returns
 UNVERIFIED with 200, and Approve/Deny keep working.
 
-Privacy: the phone's coordinates are used for this one comparison only. They
-are never logged, stored, or returned.
+Privacy: coordinates (phone or shop) are never logged or stored on sessions.
 """
 
 import json
@@ -99,6 +103,56 @@ def _kiosk_circle(kiosk_id: str):
     return float(lat), float(lng), float(circle["Radius"])
 
 
+def _geofence_response(kiosk_id: Optional[str], is_safe_segment: Callable[[Any], bool]) -> Dict[str, Any]:
+    """Return public shop geofence coordinates for on-device distance check, or UNVERIFIED."""
+    circle = _kiosk_circle(kiosk_id) if kiosk_id and is_safe_segment(kiosk_id) else None
+    if circle is None:
+        return _json(200, {"status": UNVERIFIED})
+    k_lat, k_lng, radius = circle
+    return _json(
+        200,
+        {
+            "status": "FOUND",
+            "kiosk_id": kiosk_id,
+            "lat": k_lat,
+            "lng": k_lng,
+            "radius_m": radius,
+            "location_source": "SELF_REPORTED",
+        },
+    )
+
+
+def handle_get_kiosk_geofence(
+    kiosk_id: str,
+    is_safe_segment: Callable[[Any], bool],
+) -> Dict[str, Any]:
+    """GET /v1/kiosks/{kiosk_id}/geofence: return shop's public circle without user GPS."""
+    if not is_safe_segment(kiosk_id):
+        return _error(400, "invalid_kiosk_id", "Invalid kiosk_id")
+    return _geofence_response(kiosk_id, is_safe_segment)
+
+
+def handle_get_session_geofence(
+    session_id: str,
+    caller_id: str,
+    get_session_meta: Callable[[str], Optional[Mapping[str, Any]]],
+    is_safe_segment: Callable[[Any], bool],
+) -> Dict[str, Any]:
+    """GET /v1/sessions/{session_id}/geofence: return paired kiosk's circle to session owner."""
+    if not is_safe_segment(session_id):
+        return _error(400, "invalid_session_id", "Invalid session_id")
+
+    item = get_session_meta(session_id)
+    if not item:
+        return _error(404, "not_found", "Session not found")
+    if item.get("owner_id") != caller_id:
+        return _error(403, "forbidden", "Only the session owner may fetch the kiosk geofence")
+    if int(time.time()) >= int(item["expires_at"]) or item.get("status") in _GONE_STATUSES:
+        return _error(410, "session_gone", "Session is expired, denied, or already consumed")
+
+    return _geofence_response(item.get("paired_kiosk_id"), is_safe_segment)
+
+
 def handle_location_check(
     session_id: str,
     body: Mapping[str, Any],
@@ -106,6 +160,10 @@ def handle_location_check(
     get_session_meta: Callable[[str], Optional[Mapping[str, Any]]],
     is_safe_segment: Callable[[Any], bool],
 ) -> Dict[str, Any]:
+    """DEPRECATED: legacy server-side GPS comparison; prefer GET .../geofence + on-device haversine.
+
+    Kept for backward compatibility. Phone coordinates are never logged or stored.
+    """
     if not is_safe_segment(session_id):
         return _error(400, "invalid_session_id", "Invalid session_id")
     lat = _coord(body.get("lat"), 90.0)

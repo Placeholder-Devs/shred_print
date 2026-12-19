@@ -262,6 +262,7 @@ async fn spawn_mock_ws(
         let pk_json: Value = serde_json::from_str(&pk_txt).unwrap();
         assert_eq!(pk_json["action"], "kiosk-pubkey");
         assert_eq!(pk_json["printer_class"], "Direct RAM-Only IPP");
+        assert_eq!(pk_json["printer_tls_mode"], "ipp_plaintext");
         let pk_b64 = pk_json["pk_kiosk_b64"].as_str().unwrap();
         let pk_bytes: [u8; 32] = B64.decode(pk_b64).unwrap().try_into().unwrap();
 

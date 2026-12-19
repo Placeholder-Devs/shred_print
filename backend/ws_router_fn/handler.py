@@ -34,6 +34,11 @@ PRINTER_CLASSES = (
     "Commercial Copier / MFP",
     "Unknown",
 )
+PRINTER_TLS_MODES = (
+    "ipps_pinned",
+    "ipps_unpinned",
+    "ipp_plaintext",
+)
 X25519_KEY_LEN = 32
 KWRAP_VERSION = 0x01
 KWRAP_BLOB_LEN = 93  # 0x01 || sender_epk(32) || nonce(12) || ct(32) || tag(16)
@@ -405,18 +410,27 @@ def _handle_kiosk_pubkey(
     printer_name = body.get("printer_name") or ""
     if not isinstance(printer_name, str) or len(printer_name) > 128:
         return _error(400, "invalid_printer_name")
+    printer_tls_mode = body.get("printer_tls_mode")
+    if printer_tls_mode is not None and (
+        not isinstance(printer_tls_mode, str) or printer_tls_mode not in PRINTER_TLS_MODES
+    ):
+        return _error(400, "invalid_printer_tls_mode")
+
+    payload: Dict[str, Any] = {
+        "event": "kiosk.pubkey",
+        "session_id": session_id,
+        "kiosk_id": item.get("paired_kiosk_id", ""),
+        "pk_kiosk_b64": body["pk_kiosk_b64"],
+        "printer_class": printer_class,
+        "printer_name": printer_name,
+    }
+    if printer_tls_mode is not None:
+        payload["printer_tls_mode"] = printer_tls_mode
 
     pushed = _push_to_connections(
         event,
         _list_session_connections(session_id),
-        {
-            "event": "kiosk.pubkey",
-            "session_id": session_id,
-            "kiosk_id": item.get("paired_kiosk_id", ""),
-            "pk_kiosk_b64": body["pk_kiosk_b64"],
-            "printer_class": printer_class,
-            "printer_name": printer_name,
-        },
+        payload,
         session_id=session_id,
         target_role="owner",
     )
