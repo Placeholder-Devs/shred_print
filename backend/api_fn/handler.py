@@ -13,8 +13,9 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from api_fn import authz, receipts
+from api_fn import authz, location, receipts
 from api_fn.auth import extract_caller_id
+import shredprint_metrics
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -22,6 +23,7 @@ _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _APPROVE_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/approve$")
 _DENY_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/deny$")
 _RECEIPT_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/receipt$")
+_LOCATION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/location$")
 
 _DDB_RESOURCE = None
 _DDB_CLIENT = None
@@ -556,6 +558,7 @@ def _handle_pickup_session(body: Mapping[str, Any], caller_id: str) -> Dict[str,
 
     # Cedar (Verified Permissions) must ALLOW before the single print is consumed; see authz.py.
     if (denied := authz.authorize_pickup(session_id, kiosk_id, item, now)) is not None:
+        shredprint_metrics.emit("CedarDenied", reason=json.loads(denied["body"]).get("error"))
         return denied
 
     # Atomic single-use consume: only ONE concurrent caller can satisfy print_count < max_prints.
@@ -668,5 +671,10 @@ def lambda_handler(event: Mapping[str, Any], _context: Any) -> Dict[str, Any]:
         if deny_match:
             session_id = path_params.get("session_id") or deny_match.group(1)
             return _handle_deny_session(session_id, body, caller_id)
+
+        location_match = _LOCATION_PATH_RE.match(path)
+        if location_match:
+            session_id = path_params.get("session_id") or location_match.group(1)
+            return location.handle_location_check(session_id, body, caller_id, _get_session_meta, _is_safe_segment)
 
     return _error_response(404, "not_found", f"Route not found: {method} {path}")

@@ -662,3 +662,56 @@ def test_receipt_reference_vector_verifies():
     receipt = vector["receipt"]
     assert receipt_mod.canonical_json(receipt).decode() == vector["canonical_json"]
     _verify(receipt, base64.b64decode(vector["public_key_spki_b64"]))
+
+
+# --------------------------------------------------------------------------- hourly orphan sweep + metrics
+
+import shredprint_metrics  # noqa: E402
+
+
+def test_sweep_deletes_only_orphans_and_never_vault(env):
+    _, s3, _ = env
+    _put_session("live", ttl=60)                    # active: its workflow will shred it
+    _put_session("just-expired", ttl=-60)           # expired 1 min ago: workflow still owns it
+    _put_session("long-expired", ttl=-3600)         # expired 1 h ago: shred never ran
+    for sid in ("live", "just-expired", "long-expired", "no-session"):
+        _put_object(s3, f"ephemeral/{sid}/job-1.zt")
+    _put_object(s3, "vault/user-123/doc.zt")
+
+    out = shredder.lambda_handler({"action": "sweep"}, None)
+    assert out == {"prefixes_checked": 4, "orphans_swept": 2, "objects_deleted": 2}
+    assert _keys(s3, "ephemeral/live/") and _keys(s3, "ephemeral/just-expired/")
+    assert _keys(s3, "ephemeral/long-expired/") == [] and _keys(s3, "ephemeral/no-session/") == []
+    assert _keys(s3, "vault/") == ["vault/user-123/doc.zt"]
+    # The sweep never writes proof: cloud_proven / receipts only come from the workflow.
+    assert "cloud_proven" not in _meta("long-expired")
+
+
+def test_sweep_with_nothing_to_do(env):
+    assert shredder.lambda_handler({"action": "sweep"}, None) == {
+        "prefixes_checked": 0, "orphans_swept": 0, "objects_deleted": 0,
+    }
+
+
+def test_metrics_are_emf_lines_without_ids(env, monkeypatch, capsys):
+    shredprint_metrics.emit("Shredded", reason="PRINTED")
+    assert capsys.readouterr().out == "", "no namespace configured: silent"
+
+    monkeypatch.setenv("METRICS_NAMESPACE", "ShredPrint/Test")
+    _, s3, _ = env
+    _put_session("sess-metric", status="WIPED", print_count=1)
+    _table().update_item(
+        Key={"pk": "SESSION#sess-metric", "sk": "META"},
+        UpdateExpression="SET edge_attested = :e",
+        ExpressionAttributeValues={":e": {"attested_at": int(time.time()) - 3, "kiosk_id": "kiosk-01"}},
+    )
+    _put_object(s3, "ephemeral/sess-metric/job-1.zt")
+    shredder.lambda_handler({"action": "shred", "session_id": "sess-metric", "reason": "PRINTED"}, None)
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    by_name = {next(k for k in ln if k not in ("_aws", "Reason")): ln for ln in lines}
+    assert by_name["Shredded"]["Reason"] == "PRINTED" and by_name["Shredded"]["Shredded"] == 1
+    assert by_name["Shredded"]["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "ShredPrint/Test"
+    assert 2 <= by_name["ShredLatency"]["ShredLatency"] <= 10
+    text = json.dumps(lines)
+    assert "sess-metric" not in text and "kiosk-01" not in text and "user-123" not in text
