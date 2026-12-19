@@ -7,22 +7,34 @@
 use std::net::IpAddr;
 use thiserror::Error;
 
-const DENIED_SUBSTRINGS_CI: &[&str] = &[
+pub(crate) const VIRTUAL_DENIED_SUBSTRINGS_CI: &[&str] = &[
     "print to pdf",
     "microsoft print to pdf",
     "microsoft xps document writer",
+    "microsoft shared fax",
+    "windows fax",
+    "hp fax",
+    "shared fax",
+    "fax driver",
     "cups-pdf",
+    "cups-brf",
+    "snagit",
+    "evernote",
+    "ghostscript",
+    "imagewriter",
+    "portprompt",
+    "print to file",
     "pdf",
     "xps",
     "onenote",
     "virtual",
     "/dev/null",
-    "localhost",
-    "127.0.0.1",
-    "::1",
 ];
 
-const DENIED_EXACT_NAMES_CI: &[&str] = &["fax", "microsoft fax", "nul", "null", "stdout", "stderr"];
+pub(crate) const VIRTUAL_DENIED_EXACT_NAMES_CI: &[&str] =
+    &["fax", "microsoft fax", "nul", "null", "stdout", "stderr"];
+
+const LOOPBACK_DENIED_SUBSTRINGS_CI: &[&str] = &["localhost", "127.0.0.1", "::1"];
 
 const ALLOWED_URI_SCHEMES: &[&str] = &["ipp", "ipps", "lpd", "socket", "http", "https", "usb", "smb"];
 const NETWORK_URI_SCHEMES: &[&str] = &["ipp", "ipps", "lpd", "socket", "http", "https", "smb"];
@@ -104,24 +116,9 @@ pub fn validate_printer_target(target: &str) -> Result<String, PrinterError> {
 
     let lower = trimmed.to_ascii_lowercase();
 
-    // Reject filesystem paths and local device sinks.
-    if lower.starts_with('/') || lower.starts_with("\\\\.\\") || lower.starts_with("file://") {
-        return Err(PrinterError::RejectedDestination {
-            target: trimmed.to_string(),
-            reason: "local file or device sink is forbidden".to_string(),
-        });
-    }
+    check_virtual_printer_label(trimmed, true)?;
 
-    for exact in DENIED_EXACT_NAMES_CI {
-        if lower == *exact {
-            return Err(PrinterError::RejectedDestination {
-                target: trimmed.to_string(),
-                reason: format!("virtual/non-physical destination '{exact}' is forbidden"),
-            });
-        }
-    }
-
-    for denied in DENIED_SUBSTRINGS_CI {
+    for denied in LOOPBACK_DENIED_SUBSTRINGS_CI {
         if lower.contains(denied) {
             return Err(PrinterError::RejectedDestination {
                 target: trimmed.to_string(),
@@ -164,6 +161,52 @@ pub fn validate_printer_target(target: &str) -> Result<String, PrinterError> {
     Ok(trimmed.to_string())
 }
 
+fn check_virtual_printer_label(trimmed: &str, reject_leading_slash: bool) -> Result<(), PrinterError> {
+    let lower = trimmed.to_ascii_lowercase();
+    let is_file_sink = (reject_leading_slash && lower.starts_with('/'))
+        || lower.starts_with("/dev/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/var/")
+        || lower.starts_with("\\\\.\\")
+        || lower.starts_with("file://");
+    if is_file_sink {
+        return Err(PrinterError::RejectedDestination {
+            target: trimmed.to_string(),
+            reason: "local file or device sink is forbidden".to_string(),
+        });
+    }
+
+    for exact in VIRTUAL_DENIED_EXACT_NAMES_CI {
+        if lower == *exact {
+            return Err(PrinterError::RejectedDestination {
+                target: trimmed.to_string(),
+                reason: format!("virtual/non-physical destination '{exact}' is forbidden"),
+            });
+        }
+    }
+
+    for denied in VIRTUAL_DENIED_SUBSTRINGS_CI {
+        if lower.contains(denied) {
+            return Err(PrinterError::RejectedDestination {
+                target: trimmed.to_string(),
+                reason: format!("destination matches forbidden pattern '{denied}'"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates IPP-reported printer metadata (`printer-name`, `printer-make-and-model`,
+/// `printer-info`) against the virtual-printer denylist while skipping empty values.
+pub(crate) fn check_virtual_printer_metadata(value: &str) -> Result<(), PrinterError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    check_virtual_printer_label(trimmed, false)
+}
+
 /// Convenience predicate returning `true` when `target` passes [`printer_allowlist`].
 pub fn is_printer_allowed(target: &str) -> bool {
     printer_allowlist(target).is_ok()
@@ -179,5 +222,45 @@ mod tests {
         assert!(!is_printer_allowed("ipp://user@127.0.0.1:631/ipp/print"));
         assert!(!is_printer_allowed("pipe:///tmp/print.pipe"));
         assert!(is_printer_allowed("ipp://printer.corp.local:631/ipp/print"));
+    }
+
+    #[test]
+    fn unit_virtual_driver_denylist_blocks_virtual_but_allows_physical_mfp() {
+        for denied in [
+            "Microsoft Shared Fax Driver",
+            "Windows Fax",
+            "HP Fax",
+            "Shared Fax",
+            "Generic Fax Driver",
+            "cups-brf",
+            "Snagit 2024",
+            "Evernote Printer",
+            "Ghostscript PDF",
+            "Microsoft Office Document ImageWriter",
+            "PORTPROMPT:",
+            "Print to File",
+            "Fax",
+        ] {
+            assert!(
+                !is_printer_allowed(denied),
+                "expected virtual driver '{denied}' to be rejected"
+            );
+            assert!(
+                check_virtual_printer_metadata(denied).is_err(),
+                "expected metadata '{denied}' to be rejected"
+            );
+        }
+
+        // Physical MFP descriptions must not trigger false positives on bare "fax".
+        for allowed in [
+            "HP LaserJet MFP M428fdw",
+            "Color LaserJet Print/Copy/Scan/Fax",
+            "Floor 2 Direct IPP",
+        ] {
+            assert!(
+                check_virtual_printer_metadata(allowed).is_ok(),
+                "expected physical printer metadata '{allowed}' to be allowed"
+            );
+        }
     }
 }

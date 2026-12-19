@@ -400,3 +400,137 @@ async fn integration_print_locked_buffer_rejects_error_status_0406() {
         other => panic!("expected ServerStatus, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn integration_probe_printer_rejects_virtual_metadata_on_innocent_uri() {
+    let http = reqwest::Client::new();
+
+    for (name, model, info) in [
+        ("Office Printer", "Microsoft Print to PDF", "Room 101"),
+        ("CUPS Queue", "CUPS-PDF", "Shared printer"),
+        ("Floor 2 Printer", "Generic Driver", "Print to File"),
+    ] {
+        let name_s = name.to_string();
+        let model_s = model.to_string();
+        let info_s = info.to_string();
+
+        let (uri, handle) = spawn_mock_ipp_server(move |req| {
+            let req_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+            build_ipp_printer_attrs_response(
+                req_id,
+                0x0000,
+                &name_s,
+                &model_s,
+                &info_s,
+                &["application/pdf"],
+            )
+        })
+        .await;
+
+        let err = probe_printer(&http, &uri, true)
+            .await
+            .expect_err("virtual driver metadata must be rejected");
+        handle.await.expect("mock server task");
+        assert!(
+            matches!(err, IppError::Allowlist(_)),
+            "expected IppError::Allowlist for ({name}, {model}, {info}), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn integration_probe_printer_does_not_follow_302_redirect() {
+    let http = reqwest::Client::new(); // Default client follows redirects.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect mock");
+    let addr = listener.local_addr().expect("local addr");
+    let uri = format!("ipp://127.0.0.1:{}/ipp/print", addr.port());
+
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept client");
+        let _body = read_http_body(&mut socket).await;
+        let http_resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/ipp/print\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        socket
+            .write_all(http_resp.as_bytes())
+            .await
+            .expect("write 302 response");
+        socket.shutdown().await.expect("shutdown socket");
+    });
+
+    let err = probe_printer(&http, &uri, true)
+        .await
+        .expect_err("302 redirect must not be followed");
+    handle.await.expect("mock redirect server task");
+
+    match err {
+        IppError::Protocol(msg) => assert!(
+            msg.contains("302"),
+            "expected 302 status in protocol error, got '{msg}'"
+        ),
+        other => panic!("expected IppError::Protocol(302), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn integration_print_locked_buffer_handles_chunked_response_and_rejects_302() {
+    let http = reqwest::Client::new();
+    let locked = LockedBuffer::from_slice_best_effort(b"%PDF-1.4\n%%EOF\n");
+
+    // 1. Chunked 200 OK response over direct TCP HTTP/1.1 path.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chunked mock");
+    let addr = listener.local_addr().expect("local addr");
+    let uri = format!("ipp://127.0.0.1:{}/ipp/print", addr.port());
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept client");
+        let req = read_http_body(&mut socket).await;
+        let req_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+        let ipp_resp = build_ipp_print_job_response(req_id, 0x0000, Some(91), None);
+        let mid = ipp_resp.len() / 2;
+        let (first, second) = ipp_resp.split_at(mid);
+        let mut raw_resp = Vec::new();
+        raw_resp.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        raw_resp.extend_from_slice(format!("{:x}\r\n", first.len()).as_bytes());
+        raw_resp.extend_from_slice(first);
+        raw_resp.extend_from_slice(b"\r\n");
+        raw_resp.extend_from_slice(format!("{:x}\r\n", second.len()).as_bytes());
+        raw_resp.extend_from_slice(second);
+        raw_resp.extend_from_slice(b"\r\n0\r\n\r\n");
+        socket.write_all(&raw_resp).await.expect("write chunked");
+        socket.shutdown().await.expect("shutdown socket");
+    });
+
+    let res = print_locked_buffer(&http, &uri, &locked, true)
+        .await
+        .expect("chunked Print-Job succeeds");
+    handle.await.expect("chunked server task");
+    assert_eq!(res.job_id, Some(91));
+    assert_eq!(res.copies, 1);
+
+    // 2. 302 redirect rejected without following.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect mock");
+    let addr = listener.local_addr().expect("local addr");
+    let uri = format!("ipp://127.0.0.1:{}/ipp/print", addr.port());
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept client");
+        let _req = read_http_body(&mut socket).await;
+        let http_resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/ipp/print\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        socket.write_all(http_resp.as_bytes()).await.expect("write 302");
+        socket.shutdown().await.expect("shutdown socket");
+    });
+
+    let err = print_locked_buffer(&http, &uri, &locked, true)
+        .await
+        .expect_err("302 redirect must be rejected");
+    handle.await.expect("redirect server task");
+    match err {
+        IppError::Protocol(msg) => assert!(msg.contains("302"), "got '{msg}'"),
+        other => panic!("expected IppError::Protocol(302), got {other:?}"),
+    }
+}

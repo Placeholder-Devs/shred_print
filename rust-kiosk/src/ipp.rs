@@ -2,14 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::locked_mem::LockedBuffer;
-use crate::printer::{validate_printer_target, PrinterError};
+use crate::printer::{
+    check_virtual_printer_metadata, validate_printer_target, PrinterError,
+    VIRTUAL_DENIED_EXACT_NAMES_CI, VIRTUAL_DENIED_SUBSTRINGS_CI,
+};
 use crate::types::{PrinterClass, PrinterInfo};
 
 /// Hardcoded single-copy enforcement. Shred Print never permits printing >1 copy.
@@ -39,20 +45,26 @@ const VAL_TAG_CHARSET: u8 = 0x47;
 const VAL_TAG_NATURAL_LANGUAGE: u8 = 0x48;
 const VAL_TAG_MIME_MEDIA_TYPE: u8 = 0x49;
 
-const LOCAL_MOCK_DENIED_SUBSTRINGS_CI: &[&str] = &[
-    "print to pdf",
-    "microsoft print to pdf",
-    "microsoft xps document writer",
-    "cups-pdf",
-    "pdf",
-    "xps",
-    "onenote",
-    "virtual",
-    "/dev/null",
-];
+const MAX_IPP_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_IPP_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
-const LOCAL_MOCK_DENIED_EXACT_NAMES_CI: &[&str] =
-    &["fax", "microsoft fax", "nul", "null", "stdout", "stderr"];
+/// Builds a dedicated IPP HTTP client with redirects strictly disabled.
+pub fn build_ipp_http_client() -> Result<reqwest::Client, IppError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(IppError::Http)
+}
+
+fn get_ipp_client() -> Result<&'static reqwest::Client, IppError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = build_ipp_http_client()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
 
 const MFP_KEYWORDS: &[&str] = &[
     "mfp",
@@ -233,7 +245,7 @@ fn validate_local_mock_safety(trimmed: &str) -> Result<(), IppError> {
         .into());
     }
 
-    for exact in LOCAL_MOCK_DENIED_EXACT_NAMES_CI {
+    for exact in VIRTUAL_DENIED_EXACT_NAMES_CI {
         if lower == *exact {
             return Err(PrinterError::RejectedDestination {
                 target: trimmed.to_string(),
@@ -243,7 +255,7 @@ fn validate_local_mock_safety(trimmed: &str) -> Result<(), IppError> {
         }
     }
 
-    for denied in LOCAL_MOCK_DENIED_SUBSTRINGS_CI {
+    for denied in VIRTUAL_DENIED_SUBSTRINGS_CI {
         if lower.contains(denied) {
             return Err(PrinterError::RejectedDestination {
                 target: trimmed.to_string(),
@@ -697,17 +709,31 @@ fn extract_status_message(resp: &IppResponse) -> Option<String> {
     first_string_attr(resp, "status-message")
 }
 
+fn validate_probed_printer_metadata(resp: &IppResponse) -> Result<(), IppError> {
+    for key in ["printer-name", "printer-make-and-model", "printer-info"] {
+        for value in string_list_attr(resp, key) {
+            check_virtual_printer_metadata(&value)?;
+        }
+    }
+    Ok(())
+}
+
 /// Probes an IPP port 631 printer via `Get-Printer-Attributes` (5-second timeout) and returns
 /// both printer classification info and optional print capabilities.
+///
+/// The `_http` argument is kept for caller compatibility; IPP requests always use an
+/// internal client with redirects disabled (`Policy::none()`) so a malicious 3xx cannot
+/// bounce requests to a forbidden host or virtual sink.
 pub async fn probe_printer_capabilities(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     printer_uri: &str,
     allow_local_mock_ipp: bool,
 ) -> Result<(PrinterInfo, PrinterCapabilities), IppError> {
     let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
     let request_body = encode_get_printer_attributes(&canonical_ipp_uri, 1);
+    let ipp_http = get_ipp_client()?;
 
-    let resp = http
+    let resp = ipp_http
         .post(&http_url)
         .header("Content-Type", "application/ipp")
         .timeout(Duration::from_secs(5))
@@ -731,6 +757,9 @@ pub async fn probe_printer_capabilities(
             message: extract_status_message(&ipp_resp),
         });
     }
+
+    // Reject virtual/PDF/XPS/file-sink drivers even when served from an innocent URI.
+    validate_probed_printer_metadata(&ipp_resp)?;
 
     let make_and_model = first_string_attr(&ipp_resp, "printer-make-and-model");
     let name = first_string_attr(&ipp_resp, "printer-name")
@@ -763,14 +792,245 @@ pub async fn probe_printer(
         .map(|(info, _)| info)
 }
 
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn parse_http_status_code(headers: &str) -> Result<u16, IppError> {
+    let status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(|| IppError::Protocol("IPP HTTP response missing status line".to_string()))?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(IppError::Protocol(format!(
+            "unsupported IPP HTTP version '{version}'"
+        )));
+    }
+    let code_str = parts
+        .next()
+        .ok_or_else(|| IppError::Protocol("IPP HTTP response missing status code".to_string()))?;
+    code_str
+        .parse::<u16>()
+        .map_err(|_| IppError::Protocol(format!("invalid IPP HTTP status code '{code_str}'")))
+}
+
+fn parse_http_header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, IppError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    loop {
+        let rel_end = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| IppError::Protocol("truncated chunked IPP response".to_string()))?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end]).map_err(|_| {
+            IppError::Protocol("invalid UTF-8 in IPP chunk size line".to_string())
+        })?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| IppError::Protocol(format!("invalid IPP chunk size '{size_hex}'")))?;
+        pos += rel_end + 2;
+
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+
+        if out.len().saturating_add(chunk_len) > MAX_IPP_HTTP_BODY_BYTES {
+            return Err(IppError::Protocol(
+                "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| IppError::Protocol("IPP chunk length overflow".to_string()))?;
+        if raw.len() < end + 2 || &raw[end..end + 2] != b"\r\n" {
+            return Err(IppError::Protocol("truncated IPP chunk payload".to_string()));
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
+}
+
+async fn send_ipp_print_job_http_direct(
+    http_url: &str,
+    ipp_header: &[u8],
+    doc_bytes: &[u8],
+    timeout_dur: Duration,
+) -> Result<Vec<u8>, IppError> {
+    let parsed = Url::parse(http_url).map_err(|e| IppError::InvalidUri {
+        uri: http_url.to_string(),
+        reason: e.to_string(),
+    })?;
+    let host = parsed.host_str().ok_or_else(|| IppError::InvalidUri {
+        uri: http_url.to_string(),
+        reason: "missing host".to_string(),
+    })?;
+    let connect_host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed.port_or_known_default().unwrap_or(631);
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let host_header = if port == 80 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let total_len = ipp_header.len() + doc_bytes.len();
+    let req_head = Zeroizing::new(format!(
+        "POST {path_and_query} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Content-Type: application/ipp\r\n\
+         Content-Length: {total_len}\r\n\
+         Connection: close\r\n\r\n"
+    ));
+
+    tokio::time::timeout(timeout_dur, async move {
+        let mut stream = TcpStream::connect((connect_host, port))
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP TCP connect failed: {e}")))?;
+
+        stream
+            .write_all(req_head.as_bytes())
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP HTTP head write failed: {e}")))?;
+        stream
+            .write_all(ipp_header)
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP header write failed: {e}")))?;
+        // Stream plaintext directly from the memory-locked buffer with no heap copy.
+        stream
+            .write_all(doc_bytes)
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP document write failed: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| IppError::Protocol(format!("IPP flush failed: {e}")))?;
+
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (status_code, headers, body_start) = loop {
+            let header_end = loop {
+                if let Some(pos) = find_header_end(&raw) {
+                    break pos;
+                }
+                if raw.len() >= MAX_IPP_HTTP_HEADER_BYTES {
+                    return Err(IppError::Protocol(
+                        "IPP HTTP response headers exceed 64 KiB limit".to_string(),
+                    ));
+                }
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| IppError::Protocol(format!("IPP response read failed: {e}")))?;
+                if n == 0 {
+                    return Err(IppError::Protocol(
+                        "unexpected EOF reading IPP HTTP response headers".to_string(),
+                    ));
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            };
+
+            let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let status_code = parse_http_status_code(&headers_str)?;
+            if (100..200).contains(&status_code) {
+                raw.drain(..header_end);
+                continue;
+            }
+            break (status_code, headers_str, header_end);
+        };
+
+        if !(200..300).contains(&status_code) {
+            return Err(IppError::Protocol(format!(
+                "IPP Print-Job HTTP status {status_code}"
+            )));
+        }
+
+        let is_chunked = parse_http_header_value(&headers, "transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        let content_length = parse_http_header_value(&headers, "content-length")
+            .map(|v| {
+                v.parse::<usize>().map_err(|_| {
+                    IppError::Protocol(format!("invalid IPP Content-Length header '{v}'"))
+                })
+            })
+            .transpose()?;
+
+        if let Some(len) = content_length {
+            if len > MAX_IPP_HTTP_BODY_BYTES {
+                return Err(IppError::Protocol(
+                    "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+                ));
+            }
+            let target_len = body_start + len;
+            while raw.len() < target_len {
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| IppError::Protocol(format!("IPP body read failed: {e}")))?;
+                if n == 0 {
+                    return Err(IppError::Protocol(
+                        "unexpected EOF reading IPP HTTP response body".to_string(),
+                    ));
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            return Ok(raw[body_start..target_len].to_vec());
+        }
+
+        loop {
+            let body_len = raw.len().saturating_sub(body_start);
+            if body_len > MAX_IPP_HTTP_BODY_BYTES {
+                return Err(IppError::Protocol(
+                    "IPP HTTP response body exceeds 1 MiB limit".to_string(),
+                ));
+            }
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| IppError::Protocol(format!("IPP body read failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+
+        let body_slice = &raw[body_start..];
+        if is_chunked {
+            decode_chunked_body(body_slice)
+        } else {
+            Ok(body_slice.to_vec())
+        }
+    })
+    .await
+    .map_err(|_| IppError::Protocol("IPP Print-Job timed out".to_string()))?
+}
+
 /// Streams a memory-locked plaintext document buffer over IPP `Print-Job` with `copies=1`
 /// and optional `print-color-mode` / `sides` attributes.
 ///
-/// Builds the IPP header + document bytes inside `Zeroizing<Vec<u8>>` in RAM (never writing
-/// spool/temp files to disk) and immediately zeroizes the request buffer after `.send().await`
-/// on both success and error paths.
+/// For `ipp://` / `http://`, writes the IPP header and document bytes directly from
+/// `LockedBuffer` over TCP HTTP/1.1 without copying plaintext onto the heap or following
+/// redirects. For `ipps://` / `https://`, uses an internal no-redirect `reqwest` client
+/// (`reqwest::Body` takes ownership of the assembled `Vec<u8>` because `Cargo.toml` does not
+/// enable `reqwest/stream` or depend directly on `bytes`).
 pub async fn print_locked_buffer_with_options(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     printer_uri: &str,
     buf: &LockedBuffer,
     allow_local_mock_ipp: bool,
@@ -778,33 +1038,51 @@ pub async fn print_locked_buffer_with_options(
 ) -> Result<PrintJobResult, IppError> {
     let (http_url, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
     let document_format = detect_document_format(buf.as_slice());
-    let header = encode_print_job_header_with_options(&canonical_ipp_uri, 2, document_format, options);
+    let mut header = Zeroizing::new(encode_print_job_header_with_options(
+        &canonical_ipp_uri,
+        2,
+        document_format,
+        options,
+    ));
+    let bytes_sent = header.len() + buf.len();
 
-    let mut payload = Zeroizing::new(Vec::with_capacity(header.len() + buf.len()));
-    payload.extend_from_slice(&header);
-    payload.extend_from_slice(buf.as_slice());
-    let bytes_sent = payload.len();
-
-    let send_result = http
-        .post(&http_url)
-        .header("Content-Type", "application/ipp")
-        .timeout(Duration::from_secs(30))
-        .body(std::mem::take(&mut *payload))
-        .send()
+    let resp_bytes = if http_url.starts_with("http://") {
+        let result = send_ipp_print_job_http_direct(
+            &http_url,
+            &header,
+            buf.as_slice(),
+            Duration::from_secs(30),
+        )
         .await;
+        header.zeroize();
+        result?
+    } else {
+        let mut payload = Zeroizing::new(Vec::with_capacity(bytes_sent));
+        payload.extend_from_slice(&header);
+        header.zeroize();
+        payload.extend_from_slice(buf.as_slice());
 
-    // Immediately wipe our RAM request assembly buffer regardless of HTTP outcome.
-    payload.zeroize();
+        let ipp_http = get_ipp_client()?;
+        let body = std::mem::take(&mut *payload);
+        let send_result = ipp_http
+            .post(&http_url)
+            .header("Content-Type", "application/ipp")
+            .timeout(Duration::from_secs(30))
+            .body(body)
+            .send()
+            .await;
+        payload.zeroize();
 
-    let resp = send_result?;
-    if !resp.status().is_success() {
-        return Err(IppError::Protocol(format!(
-            "IPP Print-Job HTTP status {}",
-            resp.status()
-        )));
-    }
+        let resp = send_result?;
+        if !resp.status().is_success() {
+            return Err(IppError::Protocol(format!(
+                "IPP Print-Job HTTP status {}",
+                resp.status()
+            )));
+        }
+        resp.bytes().await?.to_vec()
+    };
 
-    let resp_bytes = resp.bytes().await?;
     let ipp_resp = parse_ipp_response(&resp_bytes)?;
 
     if ipp_resp.status_code > 0x00FF {
@@ -1032,5 +1310,38 @@ mod tests {
             "sides",
             b"two-sided-long-edge"
         ));
+    }
+
+    #[test]
+    fn decode_chunked_body_parses_multi_chunk_and_extensions() {
+        let raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(raw).expect("valid chunked body");
+        assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_truncated_payload() {
+        let raw = b"5\r\nhel";
+        assert!(decode_chunked_body(raw).is_err());
+    }
+
+    #[test]
+    fn validate_probed_printer_metadata_rejects_virtual_drivers() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "printer-make-and-model".to_string(),
+            vec![IppValue::Text("Microsoft Print to PDF".to_string())],
+        );
+        assert!(matches!(
+            validate_probed_printer_metadata(&make_response(attrs)),
+            Err(IppError::Allowlist(_))
+        ));
+
+        let mut safe_attrs = BTreeMap::new();
+        safe_attrs.insert(
+            "printer-info".to_string(),
+            vec![IppValue::Text("Color LaserJet Print/Copy/Scan/Fax".to_string())],
+        );
+        assert!(validate_probed_printer_metadata(&make_response(safe_attrs)).is_ok());
     }
 }
