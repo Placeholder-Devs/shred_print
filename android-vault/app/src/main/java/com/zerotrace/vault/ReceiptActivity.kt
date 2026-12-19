@@ -2,12 +2,16 @@ package com.zerotrace.vault
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
 import com.zerotrace.vault.net.ReceiptApiClient
 import com.zerotrace.vault.net.VaultApiClient
@@ -16,6 +20,8 @@ import com.zerotrace.vault.receipt.DestructionReceipt
 import com.zerotrace.vault.receipt.ReceiptFormatter
 import com.zerotrace.vault.receipt.ReceiptParser
 import com.zerotrace.vault.receipt.ReceiptVerifier
+import com.zerotrace.vault.ui.ThemeViews
+import com.zerotrace.vault.ui.Tone
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -48,7 +54,17 @@ class ReceiptActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val paper = ContextCompat.getColor(this, R.color.paper)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(paper, paper),
+            navigationBarStyle = SystemBarStyle.light(paper, paper)
+        )
         setContentView(R.layout.activity_receipt)
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.rootReceiptScroll)) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
 
         textReceiptSessionId = findViewById(R.id.textReceiptSessionId)
         textSignatureBanner = findViewById(R.id.textSignatureBanner)
@@ -103,8 +119,7 @@ class ReceiptActivity : AppCompatActivity() {
 
         textReceiptSessionId.text = "Session: $sessionId"
         textSignatureBanner.text = "Waiting for destruction receipt..."
-        textSignatureBanner.setBackgroundColor(Color.parseColor("#E2E8F0"))
-        textSignatureBanner.setTextColor(Color.parseColor("#0F172A"))
+        ThemeViews.applyTone(textSignatureBanner, Tone.NEUTRAL)
         textReceiptError.visibility = View.GONE
         btnRetryReceipt.visibility = View.GONE
         layoutReceiptSections.visibility = View.GONE
@@ -158,8 +173,7 @@ class ReceiptActivity : AppCompatActivity() {
     private fun showError(message: String, showRetry: Boolean) {
         layoutReceiptSections.visibility = View.GONE
         textSignatureBanner.text = "Receipt unavailable"
-        textSignatureBanner.setBackgroundColor(Color.parseColor("#FEE2E2"))
-        textSignatureBanner.setTextColor(Color.parseColor("#991B1B"))
+        ThemeViews.applyTone(textSignatureBanner, Tone.BAD)
         textReceiptError.text = message
         textReceiptError.visibility = View.VISIBLE
         btnRetryReceipt.visibility = if (showRetry) View.VISIBLE else View.GONE
@@ -177,18 +191,15 @@ class ReceiptActivity : AppCompatActivity() {
         when (signatureStatus) {
             ReceiptVerifier.SignatureStatus.VALID -> {
                 textSignatureBanner.text = "Signature valid"
-                textSignatureBanner.setBackgroundColor(Color.parseColor("#DCFCE7"))
-                textSignatureBanner.setTextColor(Color.parseColor("#166534"))
+                ThemeViews.applyTone(textSignatureBanner, Tone.OK)
             }
             ReceiptVerifier.SignatureStatus.INVALID -> {
                 textSignatureBanner.text = "Signature INVALID"
-                textSignatureBanner.setBackgroundColor(Color.parseColor("#FEE2E2"))
-                textSignatureBanner.setTextColor(Color.parseColor("#B91C1C"))
+                ThemeViews.applyTone(textSignatureBanner, Tone.BAD)
             }
             ReceiptVerifier.SignatureStatus.UNCHECKED -> {
                 textSignatureBanner.text = "Signature could not be checked"
-                textSignatureBanner.setBackgroundColor(Color.parseColor("#FEF3C7"))
-                textSignatureBanner.setTextColor(Color.parseColor("#92400E"))
+                ThemeViews.applyTone(textSignatureBanner, Tone.WARN)
             }
         }
 

@@ -1,17 +1,85 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ZeroTrace Vault</string>
-    <string name="subtitle">AES-256-GCM Ephemeral Print Vault</string>
-    <string name="auth_section_title">1. Authentication</string>
-    <string name="slip_rule_toggle">Slip Rule: Use X-ZeroTrace-Dev-Auth Header</string>
-    <string name="dev_user_id_hint">Dev User ID (X-ZeroTrace-Dev-Auth)</string>
-    <string name="cognito_client_id_hint">Cognito App Client ID</string>
-    <string name="cognito_username_hint">Cognito Username / Email</string>
-    <string name="cognito_password_hint">Cognito Password</string>
-    <string name="btn_sign_in">Sign In</string>
-    <string name="vault_section_title">2. Encrypt &amp; Create Print Pass</string>
-    <string name="api_url_hint">HTTP API Base URL (outputs.json HttpApiUrl)</string>
-    <string name="btn_pick_doc">Pick PDF or Image</string>
-    <string name="btn_encrypt_upload">Encrypt (.zt) &amp; Create Print Pass</string>
-    <string name="status_idle">Status: Signed out. Pick auth mode and sign in.</string>
+    <string name="app_name">Shred Print</string>
+    <string name="subtitle">Print a document once. Nothing is kept.</string>
+
+    <!-- Sign in -->
+    <string name="sign_in_title">Sign in</string>
+    <string name="sign_in_hint_line">Use the account you made on the Shred Print website.</string>
+    <string name="username_hint">Username or email</string>
+    <string name="password_hint">Password</string>
+    <string name="btn_sign_in">Sign in</string>
+    <string name="signing_in">Signing in…</string>
+    <string name="sign_in_missing">Enter your username and password.</string>
+    <string name="sign_in_failed">Sign-in failed: %1$s</string>
+    <string name="signed_in_as">Signed in as %1$s</string>
+    <string name="btn_sign_out">Sign out</string>
+
+    <!-- Flow card -->
+    <string name="choose_title">Choose a document</string>
+    <string name="choose_body">Pick a PDF or a photo. It is locked on this phone before anything is uploaded.</string>
+    <string name="btn_choose_file">Choose PDF or image</string>
+    <string name="ready_title">Ready to create a code</string>
+    <string name="ready_body">Your file is locked here with a one-time key. Only the locked copy is uploaded.</string>
+    <string name="btn_create_code">Create print code</string>
+    <string name="btn_change_file">Choose a different file</string>
+    <string name="creating_title">Locking your file…</string>
+    <string name="creating_body">Encrypting on this phone and uploading the locked copy.</string>
+    <string name="code_title">Your pickup code</string>
+    <string name="code_body">Type this code on the shop\'s kiosk.</string>
+    <string name="code_expires">Code works until %1$s</string>
+    <string name="waiting_for_kiosk">Waiting for the kiosk…</string>
+    <string name="paired_title">Kiosk connected</string>
+    <string name="paired_body">The kiosk will ask to print. Check the request and approve it on this phone.</string>
+    <string name="paired_detail">Waiting for the print request…</string>
+    <string name="approving_title">Sending the one-time key…</string>
+    <string name="approving_body">The key is locked to this kiosk only.</string>
+    <string name="printing_title">Printing at the shop</string>
+    <string name="printing_body">Your key was sent and wiped from this phone. The kiosk is printing now.</string>
+    <string name="printing_detail">Waiting for the kiosk to confirm the wipe…</string>
+    <string name="wiped_title">Printed once and wiped</string>
+    <string name="wiped_body">The kiosk wiped your document from its memory. The cloud copy is shredded automatically.</string>
+    <string name="wiped_check_ok">Kiosk check: memory set to zero</string>
+    <string name="wiped_check_unconfirmed">Kiosk did not confirm the zero check. See the receipt for details.</string>
+    <string name="btn_view_receipt">View receipt</string>
+    <string name="btn_print_another">Print another</string>
+    <string name="btn_start_over">Start over</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="denied_title">Print denied</string>
+    <string name="denied_banner">You denied this print. Your key was wiped and the cloud copy will be shredded.</string>
+    <string name="expired_title">Code expired</string>
+    <string name="expired_banner">This code ran out before it was used. Your key was wiped and the cloud copy is shredded.</string>
+    <string name="failed_title">Something went wrong</string>
+    <string name="upload_failed">Could not create the code: %1$s</string>
+    <string name="approve_failed">Could not send the key: %1$s. Your key was wiped.</string>
+    <string name="deny_request_failed">You denied this print. Your key was wiped, but the server could not be told (%1$s). The cloud copy is shredded when the code expires.</string>
+    <string name="error_wrong_login">wrong username or password</string>
+    <string name="error_sign_in_refused">the sign-in service refused it</string>
+    <string name="error_http">the server answered with error %1$d</string>
+    <string name="error_network">no connection to the server</string>
+    <string name="error_unknown">unknown error</string>
+    <string name="printing_overdue">The code has expired and the kiosk has not confirmed the wipe yet. Your key is already wiped from this phone. Check the receipt or start over.</string>
+    <string name="ws_connected">Connected. Waiting for the kiosk…</string>
+    <string name="ws_reconnecting">Connection lost. Reconnecting…</string>
+    <string name="ws_problem">Connection problem. Retrying…</string>
+    <string name="ws_needs_sign_in">Could not connect: please sign out and sign in again.</string>
+
+    <!-- Approve dialog -->
+    <string name="approve_title">Approve 1 Print</string>
+    <string name="approve_body">A kiosk wants to print your document once.</string>
+    <string name="approve_printer">Printer: %1$s</string>
+    <string name="approve_class">Type: %1$s</string>
+    <string name="checking_location">Checking your location…</string>
+    <string name="requesting_location">Asking for location permission…</string>
+    <string name="btn_approve">Approve</string>
+    <string name="btn_deny">Deny</string>
+
+    <!-- Receipt -->
+    <string name="receipt_title">Receipt</string>
+    <string name="receipt_subtitle">Proof that your document was destroyed.</string>
+    <string name="receipt_cloud_title">Proven by AWS (signed)</string>
+    <string name="receipt_edge_title">Reported by the kiosk, not verified by AWS</string>
+    <string name="receipt_no_edge">Not printed, no kiosk report</string>
+    <string name="btn_retry">Retry</string>
+    <string name="btn_close">Close</string>
 </resources>
