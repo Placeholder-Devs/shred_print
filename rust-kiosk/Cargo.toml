@@ -31,6 +31,8 @@ futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 hkdf = "0.12"
+# In-RAM JPEG/PNG decoding for the PWG raster renderer (src/raster.rs). Same versions eframe already pulls in.
+png = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 raw-window-handle = { version = "0.6", optional = true }
 serde = { version = "1.0", features = ["derive"] }
@@ -43,16 +45,31 @@ tokio-util = "0.7"
 url = "2"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
+zune-core = "0.5"
+zune-jpeg = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# Encrypted printer link (ipps://) via Windows SChannel: many printers only offer TLS 1.2
+# RSA/CBC cipher suites that rustls refuses. Used only for the kiosk-to-printer hop.
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Loopback TLS mock printer for tests/printer_tls_tests.rs. All three are already in
+# Cargo.lock (used by reqwest), so no new crates; ring only, no aws-lc.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

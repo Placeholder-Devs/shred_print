@@ -9,9 +9,12 @@
 //! - [`wipe::verify_wiped`]: volatile `0x00` memory wipe verification
 //! - [`printer::printer_allowlist`]: virtual/PDF/XPS/loopback printer rejection
 //! - [`types`], [`cognito`], [`ws_client`], [`pickup`], [`ipp`], [`wipe_panel`]: Day-2 kiosk E2E modules
+//! - [`raster`]: in-RAM JPEG/PNG to PWG Raster rendering (fast printing on low-cost printers)
+//! - [`hardening`]: start-up process hardening (no crash dumps of document memory)
 
 pub mod cognito;
 pub mod crypto;
+pub mod hardening;
 pub mod ipp;
 pub mod kiosk_flow;
 pub mod kwrap;
@@ -19,6 +22,7 @@ pub mod locked_mem;
 pub mod pdf_meta;
 pub mod pickup;
 pub mod printer;
+pub mod raster;
 pub mod types;
 pub mod wipe;
 pub mod wipe_panel;

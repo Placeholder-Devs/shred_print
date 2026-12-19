@@ -524,6 +524,107 @@ async fn spawn_mock_ipp(print_calls: Arc<AtomicUsize>, captured_doc: Arc<Mutex<V
     format!("ipp://127.0.0.1:{}/ipp/print", addr.port())
 }
 
+/// Mock printer that answers the probe but closes the connection without any reply to the
+/// `Print-Job` once it has received the whole job (some printers print and stay silent).
+async fn spawn_mock_ipp_silent_print(print_calls: Arc<AtomicUsize>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ipp");
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = Arc::clone(&print_calls);
+            tokio::spawn(async move {
+                let req = read_http_request(&mut stream).await;
+                let (op_id, req_id, copies, _, _) = parse_ipp_request_copies_format_and_doc(&req.body);
+                match op_id {
+                    0x000B => {
+                        let resp = build_ipp_probe_response(req_id);
+                        write_http_response(&mut stream, 200, "OK", "application/ipp", &resp).await;
+                    }
+                    0x0002 => {
+                        assert_eq!(copies, Some(1), "IPP Print-Job MUST hardcode copies=1");
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.shutdown().await; // no reply at all
+                    }
+                    other => panic!("unexpected IPP op_id 0x{other:04x}"),
+                }
+            });
+        }
+    });
+
+    format!("ipp://127.0.0.1:{}/ipp/print", addr.port())
+}
+
+#[tokio::test]
+async fn e2e_printer_without_reply_still_wipes_and_attests_as_unconfirmed() {
+    let creds_file = TempCredsFile::create("silent");
+    let id_token = make_jwt(MOCK_KIOSK_SUB, "id", 4_102_444_800);
+    let access_token = make_jwt(MOCK_KIOSK_SUB, "access", 4_102_444_800);
+    let k_doc = [0xCDu8; 32];
+    let envelope = encrypt_zt_envelope(&k_doc, MOCK_PDF_BYTES);
+
+    let attestation = Arc::new(Mutex::new(None));
+    let pickup_calls = Arc::new(AtomicUsize::new(0));
+    let print_calls = Arc::new(AtomicUsize::new(0));
+
+    let cognito_ep = spawn_mock_cognito(id_token.clone(), access_token.clone()).await;
+    let ws_url = spawn_mock_ws(
+        access_token,
+        k_doc,
+        WsScenario::HappyPath,
+        Arc::clone(&attestation),
+    )
+    .await;
+    let http_url = spawn_mock_api_and_s3(
+        id_token,
+        envelope,
+        PickupScenario::HappyPath,
+        Arc::clone(&pickup_calls),
+    )
+    .await;
+    let printer_uri = spawn_mock_ipp_silent_print(Arc::clone(&print_calls)).await;
+
+    let config = KioskConfig {
+        http_base_url: http_url,
+        ws_url,
+        cognito_endpoint: cognito_ep,
+        printer_uri: printer_uri.clone(),
+        allow_local_mock_ipp: true,
+        ..KioskConfig::default()
+    };
+    let opts = KioskSessionOptions {
+        code: MOCK_CODE.to_string(),
+        printer_uri,
+        credentials_file: Some(creds_file.path.clone()),
+        allow_local_mock_ipp: true,
+        allow_unknown_printer: false,
+        use_color: false,
+        approval_timeout_secs: 5,
+    };
+
+    let mut out = Vec::new();
+    let outcome = run_kiosk_session_with_output(&config, &opts, &mut out)
+        .await
+        .expect("no printer reply after the whole job is not a failure");
+
+    assert_eq!(print_calls.load(Ordering::SeqCst), 1);
+    assert!(!outcome.print_result.printer_confirmed, "reported honestly");
+    assert_eq!(outcome.print_result.job_id, None);
+    assert!(outcome.telemetry.verified_zero);
+    assert_eq!(outcome.telemetry.non_zero_remaining, 0);
+    assert!(outcome.attestation_sent);
+    let att = attestation
+        .lock()
+        .await
+        .clone()
+        .expect("mock WS must receive wipe-attestation");
+    assert_eq!(att["action"], "wipe-attestation");
+    assert_eq!(att["verified_zero"], true);
+}
+
 #[tokio::test]
 async fn e2e_happy_path_full_kiosk_flow_prints_once_wipes_and_attests() {
     let creds_file = TempCredsFile::create("happy");

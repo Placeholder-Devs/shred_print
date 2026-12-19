@@ -108,6 +108,8 @@ pub struct ShredPrintApp {
     current_job_printed: bool,
     current_job_buffer_wiped: bool,
     pending_attestation: Option<bool>,
+    /// (encrypted, rendered_raster, printer_confirmed) of the last print, for the wipe screen.
+    pending_print_link: Option<(bool, bool, bool)>,
     pending_page_estimate: Option<usize>,
     pending_wipe_telemetry: Option<WipeTelemetry>,
 
@@ -177,6 +179,7 @@ impl ShredPrintApp {
             current_job_printed: false,
             current_job_buffer_wiped: false,
             pending_attestation: None,
+            pending_print_link: None,
             pending_page_estimate: None,
             pending_wipe_telemetry: None,
 
@@ -350,8 +353,10 @@ impl ShredPrintApp {
                 });
                 self.screen = Screen::Printing;
             }
-            KioskEvent::Printed(_res) => {
+            KioskEvent::Printed(res) => {
                 self.current_job_printed = true;
+                self.pending_print_link =
+                    Some((res.encrypted, res.rendered_raster, res.printer_confirmed));
                 if let Some(telemetry) = self.pending_wipe_telemetry.take() {
                     self.transition_to_wiped(telemetry);
                 }
@@ -433,13 +438,16 @@ impl ShredPrintApp {
             _ => format!("{} · 1 copy", theme::format_bytes_human(telemetry.wiped_bytes)),
         };
         self.printed_count += 1;
-        self.push_recent_job(detail, "Printed", true);
+        // Honest label: "Sent" when the printer never confirmed the job.
+        let confirmed = self.pending_print_link.is_none_or(|(_, _, c)| c);
+        self.push_recent_job(detail, if confirmed { "Printed" } else { "Sent" }, true);
 
         self.printing_state = None;
         self.waiting_state = None;
         self.wiped_state = Some(WipedState {
             telemetry,
             attestation_sent: self.pending_attestation,
+            printer_link: self.pending_print_link,
             wiped_at: Instant::now(),
             anim_duration: Duration::from_millis(anim_ms),
             motion_enabled: self.gui_config.motion_enabled,
@@ -454,6 +462,7 @@ impl ShredPrintApp {
         self.current_job_printed = false;
         self.current_job_buffer_wiped = false;
         self.pending_attestation = None;
+        self.pending_print_link = None;
         self.pending_page_estimate = None;
         self.pending_wipe_telemetry = None;
     }

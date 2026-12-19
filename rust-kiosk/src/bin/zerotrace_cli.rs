@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use zerotrace_core::cognito::{load_credentials, sign_in_password};
-use zerotrace_core::ipp::probe_printer;
+use zerotrace_core::ipp::probe_printer_with_plan;
 use zerotrace_core::kiosk_flow::{build_http_client, run_kiosk_session, KioskSessionOptions};
 use zerotrace_core::{
     decrypt_envelope, verify_wiped, KioskConfig, KioskKeypair, AES_256_KEY_LEN,
@@ -293,7 +293,7 @@ async fn run_login(
 
 async fn run_probe_printer(printer: String, allow_local_mock_ipp: bool) -> Result<(), String> {
     let http = build_http_client().map_err(|e| e.to_string())?;
-    let info = probe_printer(&http, &printer, allow_local_mock_ipp)
+    let (info, plan) = probe_printer_with_plan(&http, &printer, allow_local_mock_ipp)
         .await
         .map_err(|e| e.to_string())?;
     println!("PRINTER_NAME={}", info.name);
@@ -303,6 +303,17 @@ async fn run_probe_printer(printer: String, allow_local_mock_ipp: bool) -> Resul
         println!("PRINTER_MODEL={model}");
     }
     println!("SUPPORTED_FORMATS={}", info.supported_formats.join(","));
+    match &plan.secure_endpoint {
+        Some((_, uri)) => println!("ENCRYPTED_ENDPOINT={uri}"),
+        None => println!("ENCRYPTED_ENDPOINT=none"),
+    }
+    match &plan.raster {
+        Some(caps) => println!(
+            "RASTER_RENDERING=yes dpi={} srgb_8={} sgray_8={} page={:?}",
+            caps.dpi, caps.srgb_8, caps.sgray_8, caps.page
+        ),
+        None => println!("RASTER_RENDERING=no"),
+    }
     Ok(())
 }
 
@@ -364,10 +375,13 @@ async fn run_kiosk_cmd(
         .await
         .map_err(|e| e.to_string())?;
     println!(
-        "PRINT_COMPLETE session_id={} copies={} bytes_sent={} verified_zero={} attestation_sent={}",
+        "PRINT_COMPLETE session_id={} copies={} bytes_sent={} encrypted={} rendered_raster={} printer_confirmed={} verified_zero={} attestation_sent={}",
         outcome.session_id,
         outcome.print_result.copies,
         outcome.print_result.bytes_sent,
+        outcome.print_result.encrypted,
+        outcome.print_result.rendered_raster,
+        outcome.print_result.printer_confirmed,
         outcome.telemetry.verified_zero,
         outcome.attestation_sent
     );
@@ -385,6 +399,14 @@ where
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // No crash dumps of a process that may hold a decrypted document or key.
+    if matches!(cli.command, Commands::Kiosk { .. } | Commands::DecryptVerify { .. } | Commands::Gate { .. }) {
+        let report = zerotrace_core::hardening::harden_process();
+        eprintln!(
+            "HARDENING crash_dumps_disabled={} memory_read_blocked={}",
+            report.crash_dumps_disabled, report.memory_read_blocked
+        );
+    }
     let res = match cli.command {
         Commands::DecryptVerify {
             input,
