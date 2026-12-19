@@ -216,6 +216,8 @@ fn ensure_http_client(
     slot: &mut Option<reqwest::Client>,
 ) -> Result<&reqwest::Client, reqwest::Error> {
     if slot.is_none() {
+        // Shared client for Cognito, API Gateway, and S3 (allows redirects).
+        // IPP calls enforce no redirects independently inside `crate::ipp`.
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?;

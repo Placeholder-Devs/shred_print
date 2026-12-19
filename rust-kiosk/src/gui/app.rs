@@ -357,7 +357,7 @@ impl ShredPrintApp {
                 }
             }
             KioskEvent::Wiped(telemetry) => {
-                self.current_job_buffer_wiped = true;
+                self.current_job_buffer_wiped = telemetry.verified_zero;
                 if self.current_job_printed {
                     self.transition_to_wiped(telemetry);
                 } else {
