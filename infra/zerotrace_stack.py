@@ -1,5 +1,6 @@
 """ZeroTrace AWS CDK v2 infrastructure stack targeting ap-south-1."""
 
+import os
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -7,12 +8,21 @@ from aws_cdk import (
     aws_apigatewayv2 as apigwv2,
     aws_apigatewayv2_authorizers as apigwv2_authorizers,
     aws_apigatewayv2_integrations as apigwv2_integrations,
+    aws_cloudwatch as cloudwatch,
+    aws_cloudwatch_actions as cw_actions,
     aws_dynamodb as dynamodb,
+    aws_events as events,
+    aws_events_targets as events_targets,
+    aws_iam as iam,
     aws_kms as kms,
     aws_lambda as _lambda,
     aws_lambda_event_sources as lambda_event_sources,
+    aws_location as location,
     aws_logs as logs,
     aws_s3 as s3,
+    aws_sns as sns,
+    aws_sns_subscriptions as sns_subs,
+    aws_sqs as sqs,
     aws_stepfunctions as sfn,
     aws_stepfunctions_tasks as sfn_tasks,
 )
@@ -40,6 +50,8 @@ class ZeroTraceStack(cdk.Stack):
         backup. Off by default (Phone-Only Vault).
       - ``portalOrigins`` (default ``http://localhost:8080``): comma-separated browser
         origins allowed by CORS on the HTTP API (the web portal).
+      - ``alarmEmail`` (or env ``SHREDPRINT_ALARM_EMAIL``): email subscribed to the
+        alerts topic. Never commit an address; unset = topic without subscribers.
 
     No reserved or provisioned concurrency is set anywhere: fresh AWS accounts cap
     regional Lambda concurrency at 10 and such settings fail the deploy.
@@ -60,6 +72,10 @@ class ZeroTraceStack(cdk.Stack):
             ).split(",")
             if o.strip()
         ]
+        alarm_email = str(
+            self.node.try_get_context("alarmEmail") or os.environ.get("SHREDPRINT_ALARM_EMAIL", "")
+        ).strip()
+        metrics_namespace = f"ShredPrint/{self.stack_name}"
         backend_dir = str((Path(__file__).resolve().parent.parent / "backend").resolve())
 
         # Cognito User Pool + Verified Permissions (Cedar). Construct ID unchanged
@@ -146,6 +162,17 @@ class ZeroTraceStack(cdk.Stack):
             removal_policy=cdk.RemovalPolicy.DESTROY,
         )
 
+        # Amazon Location Service: one 200 m circular geofence per registered kiosk
+        # (ID = kiosk sub), seeded by scripts/register_kiosk_location.py. ApiFn only
+        # reads it. The collection needs a name: derived from the stack name.
+        geofences = location.CfnGeofenceCollection(
+            self,
+            "KioskGeofences",
+            collection_name=f"{self.stack_name}-kiosks",
+            description="Shred Print kiosk locations (200 m geofence per kiosk)",
+        )
+        geofences.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
+
         # CloudWatch LogGroups with 1-week retention and DESTROY policy.
         api_log_group = logs.LogGroup(
             self,
@@ -174,6 +201,7 @@ class ZeroTraceStack(cdk.Stack):
             memory_size=512,
             timeout=cdk.Duration.seconds(15),
             log_group=api_log_group,
+            tracing=_lambda.Tracing.ACTIVE,
             environment={
                 "TABLE_NAME": table.table_name,
                 "BUCKET_NAME": bucket.bucket_name,
@@ -185,6 +213,8 @@ class ZeroTraceStack(cdk.Stack):
                 "ENABLE_CLOUD_VAULT": enable_cloud_vault,
                 "POLICY_STORE_ID": auth.policy_store_id,
                 "RECEIPT_KEY_ID": receipt_key.key_arn,
+                "GEOFENCE_COLLECTION": geofences.collection_name,
+                "METRICS_NAMESPACE": metrics_namespace,
             },
         )
 
@@ -197,6 +227,7 @@ class ZeroTraceStack(cdk.Stack):
             memory_size=512,
             timeout=cdk.Duration.seconds(15),
             log_group=ws_log_group,
+            tracing=_lambda.Tracing.ACTIVE,
             environment={
                 "TABLE_NAME": table.table_name,
                 "ALLOW_DEV_AUTH": allow_dev_auth,
@@ -213,8 +244,11 @@ class ZeroTraceStack(cdk.Stack):
         # Ready for Day-2 Cedar wiring in the pickup path.
         auth.grant_is_authorized(api_fn)
         receipt_key.grant(api_fn, "kms:GetPublicKey")
+        api_fn.add_to_role_policy(
+            iam.PolicyStatement(actions=["geo:GetGeofence"], resources=[geofences.attr_arn])
+        )
 
-        self._add_shredder(table, bucket, lambda_code, receipt_key)
+        shredder = self._add_shredder(table, bucket, lambda_code, receipt_key, metrics_namespace)
 
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
@@ -270,6 +304,7 @@ class ZeroTraceStack(cdk.Stack):
             (apigwv2.HttpMethod.POST, "/v1/sessions/pickup"),
             (apigwv2.HttpMethod.GET, "/v1/sessions/{session_id}/receipt"),
             (apigwv2.HttpMethod.GET, "/v1/receipts/public-key"),
+            (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/location"),
         ]
         if enable_cloud_vault != "true":
             http_routes.remove((apigwv2.HttpMethod.POST, "/v1/presign/vault"))
@@ -336,6 +371,20 @@ class ZeroTraceStack(cdk.Stack):
         cdk.CfnOutput(self, "BucketName", value=bucket.bucket_name)
         cdk.CfnOutput(self, "TableName", value=table.table_name)
         cdk.CfnOutput(self, "ReceiptKeyArn", value=receipt_key.key_arn)
+        cdk.CfnOutput(self, "GeofenceCollectionName", value=geofences.collection_name)
+
+        self._add_monitoring(
+            functions={
+                "ApiFn": api_fn,
+                "WsRouterFn": ws_router_fn,
+                "ShredderFn": shredder["shredder_fn"],
+                "ShredTriggerFn": shredder["trigger_fn"],
+            },
+            state_machine=shredder["state_machine"],
+            queues=shredder["queues"],
+            metrics_namespace=metrics_namespace,
+            alarm_email=alarm_email,
+        )
 
     def _add_shredder(
         self,
@@ -343,7 +392,8 @@ class ZeroTraceStack(cdk.Stack):
         bucket: s3.Bucket,
         lambda_code: _lambda.Code,
         receipt_key: kms.Key,
-    ) -> None:
+        metrics_namespace: str,
+    ) -> dict:
         """Step Functions shredder: delete ephemeral/<session_id>/ on print, deny or timeout.
 
         One Standard workflow execution per session (name = session_id):
@@ -372,12 +422,15 @@ class ZeroTraceStack(cdk.Stack):
             handler="shredder_fn.handler.lambda_handler",
             code=lambda_code,
             memory_size=256,
-            timeout=cdk.Duration.seconds(30),
+            # 60 s: the hourly sweep may list and delete many prefixes.
+            timeout=cdk.Duration.seconds(60),
             log_group=shredder_log_group,
+            tracing=_lambda.Tracing.ACTIVE,
             environment={
                 "TABLE_NAME": table.table_name,
                 "BUCKET_NAME": bucket.bucket_name,
                 "RECEIPT_KEY_ID": receipt_key.key_arn,
+                "METRICS_NAMESPACE": metrics_namespace,
             },
         )
         # Signs the receipt after each shred (sign only: no decrypt, no admin).
@@ -456,6 +509,7 @@ class ZeroTraceStack(cdk.Stack):
             # Longest session TTL is 3600 s (+ grace); nothing should run longer.
             timeout=cdk.Duration.hours(2),
             removal_policy=cdk.RemovalPolicy.DESTROY,
+            tracing_enabled=True,
         )
 
         trigger_log_group = logs.LogGroup(
@@ -476,6 +530,7 @@ class ZeroTraceStack(cdk.Stack):
             memory_size=256,
             timeout=cdk.Duration.seconds(30),
             log_group=trigger_log_group,
+            tracing=_lambda.Tracing.ACTIVE,
             environment={
                 "STATE_MACHINE_ARN": state_machine.state_machine_arn,
                 "SHRED_GRACE_SEC": "15",
@@ -483,6 +538,53 @@ class ZeroTraceStack(cdk.Stack):
         )
         state_machine.grant_start_execution(trigger_fn)
         state_machine.grant_task_response(trigger_fn)
+
+        # Dead-letter queues: nothing that failed to shred disappears silently.
+        def _dlq(construct_id: str) -> sqs.Queue:
+            return sqs.Queue(
+                self,
+                construct_id,
+                retention_period=cdk.Duration.days(14),
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                removal_policy=cdk.RemovalPolicy.DESTROY,
+            )
+
+        trigger_dlq = _dlq("ShredTriggerDlq")  # stream records ShredTriggerFn gave up on
+        failed_shreds = _dlq("ShredFailuresQueue")  # workflows that FAILED / TIMED_OUT / ABORTED
+        sweep_dlq = _dlq("OrphanSweepDlq")  # sweep invocations EventBridge could not deliver
+
+        events.Rule(
+            self,
+            "ShredWorkflowFailedRule",
+            description="Shred workflow ended without shredding: keep a record in SQS",
+            event_pattern=events.EventPattern(
+                source=["aws.states"],
+                detail_type=["Step Functions Execution Status Change"],
+                detail={
+                    "status": ["FAILED", "TIMED_OUT", "ABORTED"],
+                    "stateMachineArn": [state_machine.state_machine_arn],
+                },
+            ),
+            targets=[events_targets.SqsQueue(failed_shreds)],
+        )
+
+        # Hourly safety net: shred ephemeral/ objects whose own workflow never ran.
+        events.Rule(
+            self,
+            "OrphanSweepSchedule",
+            description="Hourly sweep of leftover ephemeral/ objects",
+            schedule=events.Schedule.rate(cdk.Duration.hours(1)),
+            targets=[
+                events_targets.LambdaFunction(
+                    shredder_fn,
+                    event=events.RuleTargetInput.from_object({"action": "sweep"}),
+                    retry_attempts=0,
+                    dead_letter_queue=sweep_dlq,
+                )
+            ],
+        )
+
         trigger_fn.add_event_source(
             lambda_event_sources.DynamoEventSource(
                 table,
@@ -491,6 +593,7 @@ class ZeroTraceStack(cdk.Stack):
                 retry_attempts=5,
                 bisect_batch_on_error=True,
                 report_batch_item_failures=True,
+                on_failure=lambda_event_sources.SqsDlq(trigger_dlq),
                 filters=[
                     _lambda.FilterCriteria.filter(
                         {
@@ -507,3 +610,139 @@ class ZeroTraceStack(cdk.Stack):
         )
 
         cdk.CfnOutput(self, "ShredWorkflowArn", value=state_machine.state_machine_arn)
+        return {
+            "shredder_fn": shredder_fn,
+            "trigger_fn": trigger_fn,
+            "state_machine": state_machine,
+            "queues": {
+                "ShredTriggerDlq": trigger_dlq,
+                "ShredFailuresQueue": failed_shreds,
+                "OrphanSweepDlq": sweep_dlq,
+            },
+        }
+
+    def _add_monitoring(
+        self,
+        *,
+        functions: dict,
+        state_machine: sfn.StateMachine,
+        queues: dict,
+        metrics_namespace: str,
+        alarm_email: str,
+    ) -> None:
+        """SNS alerts topic, alarms and one CloudWatch dashboard.
+
+        Alarms: any message in a dead-letter queue, any Lambda error, any failed
+        shred workflow. Custom metrics come from the Lambdas' EMF log lines
+        (backend/shredprint_metrics.py): Shredded{Reason}, ShredLatency,
+        CedarDenied{Reason}, OrphansSwept.
+        """
+        topic = sns.Topic(self, "AlertsTopic", display_name="Shred Print alerts")
+        topic.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
+        if alarm_email:
+            topic.add_subscription(sns_subs.EmailSubscription(alarm_email))
+        notify = cw_actions.SnsAction(topic)
+        five_min = cdk.Duration.minutes(5)
+
+        def _alarm(construct_id: str, metric: cloudwatch.IMetric, description: str) -> None:
+            alarm = cloudwatch.Alarm(
+                self,
+                construct_id,
+                metric=metric,
+                threshold=1,
+                evaluation_periods=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+                alarm_description=description,
+            )
+            alarm.add_alarm_action(notify)
+
+        for name, queue in queues.items():
+            _alarm(
+                f"{name}Alarm",
+                queue.metric_approximate_number_of_messages_visible(period=five_min, statistic="Maximum"),
+                f"{name} has messages: something was not shredded or swept",
+            )
+        for name, fn in functions.items():
+            _alarm(f"{name}ErrorsAlarm", fn.metric_errors(period=five_min, statistic="Sum"), f"{name} errors")
+        _alarm(
+            "ShredWorkflowFailedAlarm",
+            state_machine.metric_failed(period=five_min, statistic="Sum"),
+            "A shred workflow failed",
+        )
+
+        def _custom(name: str, reason: str | None = None, statistic: str = "Sum", label: str | None = None):
+            return cloudwatch.Metric(
+                namespace=metrics_namespace,
+                metric_name=name,
+                dimensions_map={"Reason": reason} if reason else None,
+                statistic=statistic,
+                period=five_min,
+                label=label or (f"{name} {reason}" if reason else name),
+            )
+
+        dashboard = cloudwatch.Dashboard(self, "ShredPrintDashboard")
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Sessions shredded (by reason)",
+                left=[
+                    _custom("Shredded", "PRINTED", label="Printed (wipe attested)"),
+                    _custom("Shredded", "DENIED", label="Denied"),
+                    _custom("Shredded", "TIMEOUT", label="Expired unused"),
+                ],
+                width=12,
+            ),
+            cloudwatch.GraphWidget(
+                title="Wipe attested -> S3 copy gone (seconds)",
+                left=[
+                    _custom("ShredLatency", statistic="Average", label="Average"),
+                    _custom("ShredLatency", statistic="Maximum", label="Max"),
+                ],
+                width=12,
+            ),
+        )
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Cedar denied pickups",
+                left=[
+                    _custom("CedarDenied", "policy_deny", label="Policy deny"),
+                    _custom("CedarDenied", "policy_unavailable", label="AVP unavailable (fail closed)"),
+                ],
+                width=8,
+            ),
+            cloudwatch.GraphWidget(
+                title="Shred workflows",
+                left=[
+                    state_machine.metric_started(period=five_min, statistic="Sum", label="Started"),
+                    state_machine.metric_succeeded(period=five_min, statistic="Sum", label="Succeeded"),
+                    state_machine.metric_failed(period=five_min, statistic="Sum", label="Failed"),
+                ],
+                width=8,
+            ),
+            cloudwatch.GraphWidget(
+                title="Lambda errors",
+                left=[fn.metric_errors(period=five_min, statistic="Sum", label=n) for n, fn in functions.items()],
+                width=8,
+            ),
+        )
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Dead-letter queues (should stay 0)",
+                left=[
+                    q.metric_approximate_number_of_messages_visible(period=five_min, statistic="Maximum", label=n)
+                    for n, q in queues.items()
+                ],
+                width=12,
+            ),
+            cloudwatch.GraphWidget(
+                title="Orphans swept (hourly safety net)",
+                left=[_custom("OrphansSwept", label="Orphan prefixes swept")],
+                width=12,
+            ),
+        )
+        cdk.CfnOutput(self, "AlertsTopicArn", value=topic.topic_arn)
+        cdk.CfnOutput(
+            self,
+            "DashboardUrl",
+            value=f"https://{self.region}.console.aws.amazon.com/cloudwatch/home?region={self.region}#dashboards:name={dashboard.dashboard_name}",
+        )

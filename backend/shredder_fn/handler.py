@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Mapping
 import boto3
 from botocore.exceptions import ClientError
 
+import shredprint_metrics
 from shredder_fn import receipt as receipt_mod
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -31,6 +32,12 @@ VALID_REASONS = ("PRINTED", "DENIED", "TIMEOUT")
 _EXPIRABLE_STATUSES = ("PENDING", "APPROVED")
 # Any of these means Cedar/the pickup path will refuse the session from now on.
 _REVOKED_STATUSES = ("WIPED", "DENIED", "EXPIRED", "CONSUMED")
+
+# The hourly sweep only touches a session's ephemeral/ objects this long after
+# it expired (its own workflow shreds at expiry + 15 s), or when the session
+# item no longer exists. So it can never race a live session.
+DEFAULT_SWEEP_AFTER_EXPIRY_SEC = 900
+_SWEEP_MAX_PREFIXES = 1000
 
 # After the shred, keep the session item (and its receipt) this long so the
 # owner can still fetch the receipt; the item's original ttl is its expiry.
@@ -218,6 +225,12 @@ def _shred(event: Mapping[str, Any]) -> Dict[str, Any]:
 
     receipt_signed = _store_receipt(table, key, now) if session_found else False
 
+    shredprint_metrics.emit("Shredded", reason=reason)
+    edge = (item or {}).get("edge_attested") or {}
+    if reason == "PRINTED" and "attested_at" in edge:
+        # Seconds from the kiosk's wipe attestation to the S3 copy being gone.
+        shredprint_metrics.emit("ShredLatency", max(0, now - int(edge["attested_at"])), unit="Seconds")
+
     return {
         "session_id": session_id,
         "reason": reason,
@@ -229,11 +242,59 @@ def _shred(event: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _sweep_after_expiry_sec() -> int:
+    try:
+        return max(60, int(os.environ.get("SWEEP_AFTER_EXPIRY_SEC", DEFAULT_SWEEP_AFTER_EXPIRY_SEC)))
+    except ValueError:
+        return DEFAULT_SWEEP_AFTER_EXPIRY_SEC
+
+
+def _session_prefixes(bucket: str) -> List[str]:
+    """Session IDs that still have objects under ephemeral/."""
+    ids: List[str] = []
+    paginator = _get_s3_client().get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix="ephemeral/", Delimiter="/"):
+        for cp in page.get("CommonPrefixes", []):
+            ids.append(cp["Prefix"][len("ephemeral/") :].rstrip("/"))
+            if len(ids) >= _SWEEP_MAX_PREFIXES:
+                return ids
+    return ids
+
+
+def _sweep(_event: Mapping[str, Any]) -> Dict[str, Any]:
+    """Hourly safety net (EventBridge): delete ephemeral/ objects whose shred never ran.
+
+    Deletes a session's objects only if its session item is gone, or it expired
+    more than SWEEP_AFTER_EXPIRY_SEC ago. Never touches vault/. It does not
+    write cloud_proven or a receipt: those come only from the session's own
+    workflow. Logs counts only.
+    """
+    bucket = os.environ["BUCKET_NAME"]
+    table = _get_table()
+    now = int(time.time())
+    min_age = _sweep_after_expiry_sec()
+    checked = swept = deleted = 0
+    for session_id in _session_prefixes(bucket):
+        checked += 1
+        if session_id in (".", "..") or not _SAFE_SEGMENT_RE.match(session_id):
+            continue  # not a key ApiFn would ever create; leave it for the lifecycle rule
+        item = table.get_item(Key={"pk": f"SESSION#{session_id}", "sk": "META"}, ConsistentRead=True).get("Item")
+        if item is not None and now < int(item.get("expires_at", 0)) + min_age:
+            continue
+        deleted += _delete_prefix(bucket, f"ephemeral/{session_id}/")
+        swept += 1
+    if swept:
+        shredprint_metrics.emit("OrphansSwept", swept)
+    return {"prefixes_checked": checked, "orphans_swept": swept, "objects_deleted": deleted}
+
+
 def lambda_handler(event: Mapping[str, Any], _context: Any) -> Dict[str, Any]:
-    """Entry point for the Step Functions tasks (`action`: register_token | shred)."""
+    """Entry point (`action`): register_token | shred (Step Functions), sweep (hourly EventBridge)."""
     action = event.get("action")
     if action == "register_token":
         return _register_token(event)
     if action == "shred":
         return _shred(event)
-    raise ShredderInputError("action must be register_token or shred")
+    if action == "sweep":
+        return _sweep(event)
+    raise ShredderInputError("action must be register_token, shred or sweep")

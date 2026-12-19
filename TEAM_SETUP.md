@@ -50,8 +50,16 @@ real Cognito accounts.
 - **Cedar check before pickup** (Verified Permissions). It fails closed: if AVP can't be reached, pickup returns
   `403 policy_unavailable`; retry in a few seconds.
 
-**Not built yet (Day 3+):** KMS-signed receipts, Location geofence, SNS, CloudWatch dashboard, Amplify portal,
-kiosk GUI.
+**Live since 2026-12-19 (Day 3):**
+- **KMS-signed split receipt:** `GET /v1/sessions/{id}/receipt` (owner only, `409` until shredded) and
+  `GET /v1/receipts/public-key`. Sample for client tests: `docs/receipt_test_vector.json`; how to verify: README §7.
+- **CORS** on the HTTP API for the web portal (`http://localhost:8080` for local dev).
+- **Location check:** `POST /v1/sessions/{id}/location` → `VERIFIED` / `TOO_FAR` / `UNVERIFIED` (README §3, §4c).
+  A kiosk shows `UNVERIFIED` until its location is registered (ask Adhithya).
+- **Monitoring:** dead-letter queues, hourly leftover sweep, alarms → SNS, CloudWatch dashboard, X-Ray (README §4d).
+- **Kiosk GUI** (`shredprint-kiosk`, `--features gui`): see `rust-kiosk/README.md`.
+
+**Not built yet:** Amplify-hosted web portal.
 
 ---
 
@@ -115,11 +123,11 @@ Keep passwords and tokens out of Git, chats and screenshots.
 python -m venv infra/.venv
 # Linux/macOS: source infra/.venv/bin/activate   Windows: infra\.venv\Scripts\activate
 pip install -r infra/requirements.txt moto pytest cedarpy cryptography
-pytest -q backend/api_fn/tests backend/ws_router_fn/tests backend/shredder_fn/tests infra/tests policies/tests   # expect 81 passed
+pytest -q backend/api_fn/tests backend/ws_router_fn/tests backend/shredder_fn/tests infra/tests policies/tests   # expect 117 passed
 ```
 The test dependencies are not in `infra/requirements.txt` yet; install them as above.
 
-**Rust kiosk:** `cd rust-kiosk && cargo test` (expect 52 passed).
+**Rust kiosk:** `cd rust-kiosk && cargo test` (all pass; add `--features gui` to include the GUI tests).
 - Windows: the MSVC toolchain (Visual Studio Build Tools, C++ workload) works out of the box. With the GNU
   toolchain (`stable-x86_64-pc-windows-gnu`) you also need MinGW's `dlltool` on PATH (e.g. WinLibs), or
   `windows-sys` fails with "dlltool.exe: program not found".

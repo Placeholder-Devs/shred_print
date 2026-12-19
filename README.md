@@ -143,6 +143,13 @@ The receipt-signing public key, for verifying `signature_b64`. Any signed-in cal
 - **Response (`200 OK`):** `{ "kms_key_id": "arn:aws:kms:ap-south-1:…", "signing_algorithm": "ECDSA_SHA_256", "public_key_spki_b64": "<base64 DER SubjectPublicKeyInfo, P-256>" }`
 - **Errors:** `503 receipts_unavailable` if the stack has no signing key configured.
 
+#### `POST /v1/sessions/{session_id}/location`
+**Owner-only** location check for the **Approve 1 Print** modal (§4c). Information only: it never blocks Approve or Deny.
+- **Request:** `{ "lat": 12.9756, "lng": 77.6050 }` (the phone's GPS fix; numbers, `lat` −90..90, `lng` −180..180).
+- **Response (`200 OK`):** `{ "status": "VERIFIED" | "TOO_FAR" | "UNVERIFIED", "distance_m": 140 }`. `VERIFIED` = within the paired kiosk's radius (200 m); `TOO_FAR` = outside it; `UNVERIFIED` (no `distance_m`) = no kiosk paired yet, kiosk not registered, or Location Service unavailable.
+- **Errors:** `400 invalid_location` / `invalid_session_id`; `403 forbidden` (not the owner); `404 not_found`; `410 session_gone` (expired, denied or consumed). Clients show any error as **Location Unverified**.
+- The coordinates are compared once and then dropped: never logged, stored or returned.
+
 #### `GET /health`
 Returns `200 OK` `{ "status": "ok", "service": "zerotrace-api" }`.
 
@@ -185,6 +192,21 @@ One Standard Step Functions execution per session (execution name = `session_id`
 - `shred_task_token` is the Step Functions task token, stored on the session while the workflow waits and removed after the shred. It is not a secret key, but clients never need it.
 - After writing `cloud_proven`, `ShredderFn` builds the split receipt (§7), signs it with the stack's KMS key and stores it as `receipt` on the session item, then moves the item's `ttl` to 7 days after the shred so the owner can still fetch it. It is signed once: a re-run never re-signs or replaces it. If KMS fails, the task fails and Step Functions retries the (idempotent) shred.
 - The `vault/` lane is never touched by the shredder (its IAM is limited to `ephemeral/*`).
+
+---
+
+### 4c. Location check (Amazon Location Service)
+
+- Each kiosk is registered once as a **circular geofence** in the stack's geofence collection (`GeofenceCollectionName` output): ID = the kiosk's Cognito `sub`, centre = the print shop, radius 200 m. Register with `scripts/register_kiosk_location.py` (an AWS change: stack owner only).
+- `POST /v1/sessions/{id}/location` reads the geofence of the kiosk **paired** to the session (`paired_kiosk_id`) and compares the phone's position with it (great-circle distance). `ApiFn` may only `geo:GetGeofence`.
+- No kiosk paired yet → `UNVERIFIED`, so the phone should check after `session.paired` / `kiosk.pubkey`.
+
+### 4d. Monitoring
+
+- **Dead-letter queues (SQS):** stream records the shred trigger gave up on, shred workflows that ended `FAILED` / `TIMED_OUT` / `ABORTED` (EventBridge rule), and undeliverable sweep runs.
+- **Hourly sweep (EventBridge → `ShredderFn` `{"action": "sweep"}`, no retries, DLQ):** deletes `ephemeral/<id>/` objects whose session item is gone or that expired more than 15 min ago. It never writes `cloud_proven` or a receipt, and never touches `vault/`.
+- **Alarms → SNS `AlertsTopic`:** any DLQ message, any Lambda error, any failed workflow. **Dashboard** (`DashboardUrl` output): sessions shredded by reason, wipe-to-shred seconds, Cedar denies, workflows, Lambda errors, DLQ depth, orphans swept. Custom metrics are CloudWatch EMF log lines with counts only (no IDs).
+- **X-Ray** tracing on every Lambda and the shred workflow.
 
 ---
 
@@ -264,6 +286,7 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
 | `printTtlSec` | `60` | Default print-session TTL (`DEFAULT_PRINT_TTL_SEC`). |
 | `enableCloudVault` | `false` | `true` routes `POST /v1/presign/vault` (`[OPTIONAL]` cloud backup). |
 | `portalOrigins` | `http://localhost:8080` | Comma-separated browser origins allowed by CORS on the HTTP API (web portal). |
+| `alarmEmail` | *(unset)* | Email subscribed to the alerts topic (also read from env `SHREDPRINT_ALARM_EMAIL`). Never commit an address. Unset = no subscriber, so pass it on every deploy that should keep it. |
 
 No `reserved_concurrent_executions` or provisioned concurrency anywhere (fresh accounts cap regional concurrency at 10).
 

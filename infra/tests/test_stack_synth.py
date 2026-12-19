@@ -222,3 +222,75 @@ def test_http_api_cors_for_web_portal() -> None:
     assert cors["AllowOrigins"] == ["http://localhost:8080", "https://main.example.amplifyapp.com"]
     ws = next(a for a in api if a["Properties"].get("ProtocolType") == "WEBSOCKET")
     assert "CorsConfiguration" not in ws["Properties"]
+
+
+def test_location_geofences_and_least_privilege() -> None:
+    template = _synth()
+    colls = _of_type(template, "AWS::Location::GeofenceCollection")
+    assert len(colls) == 1
+    assert colls[0]["Properties"]["CollectionName"] == "TestZeroTraceStack-kiosks"
+    assert colls[0]["DeletionPolicy"] == "Delete"
+    assert "POST /v1/sessions/{session_id}/location" in _route_keys(template)
+
+    geo_by_role: dict[str, set[str]] = {}
+    for pol in _of_type(template, "AWS::IAM::Policy"):
+        for st in pol["Properties"]["PolicyDocument"]["Statement"]:
+            acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            for role in pol["Properties"].get("Roles", []):
+                geo_by_role.setdefault(role["Ref"], set()).update(a for a in acts if a.startswith("geo:"))
+    fns = {f["Properties"]["Handler"]: f["Properties"] for f in _of_type(template, "AWS::Lambda::Function") if "Handler" in f["Properties"]}
+    for handler, props in fns.items():
+        actions = geo_by_role.get(props["Role"]["Fn::GetAtt"][0], set())
+        assert actions == ({"geo:GetGeofence"} if handler.startswith("api_fn") else set()), handler
+    assert "GEOFENCE_COLLECTION" in fns["api_fn.handler.lambda_handler"]["Environment"]["Variables"]
+
+
+def test_dead_letter_queues_sweep_and_failed_workflow_rule() -> None:
+    template = _synth()
+    queues = _of_type(template, "AWS::SQS::Queue")
+    assert len(queues) == 3
+    for q in queues:
+        assert q["DeletionPolicy"] == "Delete"
+        assert q["Properties"]["MessageRetentionPeriod"] == 14 * 24 * 3600
+
+    esm = _of_type(template, "AWS::Lambda::EventSourceMapping")[0]["Properties"]
+    assert "OnFailure" in esm["DestinationConfig"], "stream records that keep failing go to a DLQ"
+
+    rules = _of_type(template, "AWS::Events::Rule")
+    sweep = next(r["Properties"] for r in rules if r["Properties"].get("ScheduleExpression"))
+    assert sweep["ScheduleExpression"] == "rate(1 hour)"
+    target = sweep["Targets"][0]
+    assert json.loads(target["Input"]) == {"action": "sweep"}
+    assert target["RetryPolicy"]["MaximumRetryAttempts"] == 0
+    assert "DeadLetterConfig" in target
+
+    failed = next(r["Properties"] for r in rules if "EventPattern" in r["Properties"])
+    assert failed["EventPattern"]["source"] == ["aws.states"]
+    assert set(failed["EventPattern"]["detail"]["status"]) == {"FAILED", "TIMED_OUT", "ABORTED"}
+
+
+def test_alarms_dashboard_and_alerts_topic() -> None:
+    template = _synth()
+    alarms = _of_type(template, "AWS::CloudWatch::Alarm")
+    assert len(alarms) == 8  # 3 DLQs + 4 Lambdas + failed workflows
+    topic_id = next(k for k, v in template["Resources"].items() if v["Type"] == "AWS::SNS::Topic")
+    for a in alarms:
+        assert a["Properties"]["AlarmActions"] == [{"Ref": topic_id}]
+        assert a["Properties"]["TreatMissingData"] == "notBreaching"
+    assert len(_of_type(template, "AWS::CloudWatch::Dashboard")) == 1
+    assert not _of_type(template, "AWS::SNS::Subscription"), "no email unless one is given at deploy time"
+
+    with_email = _synth({"alarmEmail": "alerts@example.invalid"})
+    subs = _of_type(with_email, "AWS::SNS::Subscription")
+    assert len(subs) == 1 and subs[0]["Properties"]["Protocol"] == "email"
+
+
+def test_xray_tracing_everywhere_and_still_no_reserved_concurrency() -> None:
+    template = _synth()
+    for f in _of_type(template, "AWS::Lambda::Function"):
+        props = f["Properties"]
+        if props.get("Handler", "").split(".")[0] in ("api_fn", "ws_router_fn", "shredder_fn"):
+            assert props["TracingConfig"] == {"Mode": "Active"}, props["Handler"]
+            assert "ReservedConcurrentExecutions" not in props
+    sm = _of_type(template, "AWS::StepFunctions::StateMachine")[0]["Properties"]
+    assert sm["TracingConfiguration"] == {"Enabled": True}
