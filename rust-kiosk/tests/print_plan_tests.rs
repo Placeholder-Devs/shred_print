@@ -517,3 +517,31 @@ async fn reply_wait_is_not_cut_short_by_the_send_deadline() {
     assert!(res.printer_confirmed);
     assert_eq!(res.job_id, Some(7));
 }
+
+/// Like the HP Ink Tank 410: the printer only finishes (and replies) once the kiosk
+/// half-closes. With the default timeouts that must happen within a few seconds, not 30.
+#[tokio::test]
+async fn default_timeouts_half_close_quickly_for_printers_waiting_for_eof() {
+    let (port, handle) = spawn_silent_printer(SilentMode::ReplyAfterEof).await;
+    let uri = format!("ipp://127.0.0.1:{port}/ipp/print");
+    let doc = LockedBuffer::from_slice_best_effort(b"%PDF-1.4\n%%EOF\n");
+    let http = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let res = print_locked_buffer_with_plan(
+        &http,
+        &uri,
+        &doc,
+        true,
+        PrintOptions::default(),
+        &PrintPlan::default(),
+    )
+    .await
+    .expect("print");
+    handle.await.expect("server");
+    assert!(res.printer_confirmed);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "half-close came after {:?}; EOF-waiting printers would stall mid-page",
+        started.elapsed()
+    );
+}

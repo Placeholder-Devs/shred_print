@@ -1205,7 +1205,9 @@ fn build_ipp_request_target(http_url: &str, total_len: usize) -> Result<IppReque
 /// How long the kiosk waits for the printer's reply once the whole document has been sent.
 ///
 /// Some printers (seen live on an HP Ink Tank Wireless 410) print the page but never send
-/// the `Print-Job` reply. After `reply_wait` the kiosk half-closes its side ("no more data"),
+/// the `Print-Job` reply, and also hold back the end of the page until the kiosk half-closes
+/// (they ignore `Content-Length`), so a long `reply_wait` stalls the page mid-print.
+/// After `reply_wait` the kiosk half-closes its side ("no more data"),
 /// waits `reply_wait_after_close` more, and then finishes without a reply, reporting
 /// `printer_confirmed = false` instead of hanging on "Printing". A printer that closes the
 /// connection without a reply after receiving the whole job is treated the same way.
@@ -1221,11 +1223,16 @@ pub struct PrintTimeouts {
     pub reply_wait_after_close: Duration,
 }
 
+/// Wait for the `Print-Job` reply before half-closing (see [`PrintTimeouts`]).
+pub const DEFAULT_REPLY_WAIT_BEFORE_HALF_CLOSE: Duration = Duration::from_secs(2);
+
 impl Default for PrintTimeouts {
     fn default() -> Self {
         Self {
             total: PRINT_JOB_TIMEOUT,
-            reply_wait: Duration::from_secs(30),
+            // Short: half-close soon so printers that wait for EOF finish the page. A late
+            // reply is still read after the half-close (`reply_wait_after_close`).
+            reply_wait: DEFAULT_REPLY_WAIT_BEFORE_HALF_CLOSE,
             reply_wait_after_close: Duration::from_secs(15),
         }
     }
