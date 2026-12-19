@@ -14,7 +14,7 @@ window.SHRED_PRINT_CONFIG = Object.freeze({
   USE_FAKE_DATA: true,
 
   // Kiosk app download link. Adhithya provides it later; empty = "coming soon" button.
-  KIOSK_DOWNLOAD_URL: "",
+  KIOSK_DOWNLOAD_URL: "https://github.com/Placeholder-Devs/shred_print/releases/download/kiosk-v1.0.0-p0/shredprint-kiosk.exe",
 
   // Shop map (Amazon Location). The hosted site gets the key at deploy time; locally it
   // stays empty and the register page shows the coordinate boxes without a map.
