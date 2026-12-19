@@ -153,7 +153,9 @@ The receipt-signing public key, for verifying `signature_b64`. Any signed-in cal
 #### `GET /health`
 Returns `200 OK` `{ "status": "ok", "service": "zerotrace-api" }`.
 
-Browser calls (web portal): the HTTP API answers CORS preflights for the origins in CDK context `portalOrigins` (§8); headers `Authorization`, `Content-Type`; methods `GET`, `POST`.
+Browser calls (web portal): the HTTP API answers CORS preflights for the hosted portal's Amplify URL (stack output `WebPortalUrl`) plus the origins in CDK context `portalOrigins` (§8); headers `Authorization`, `Content-Type`; methods `GET`, `POST`.
+
+Web portal hosting: every `cdk deploy` publishes `web-portal/` to Amplify Hosting (no Git connection). The hosted site gets a `config.js` generated from live stack values with `USE_FAKE_DATA: false`; `web-portal/config.js` in the repo stays the copy for local runs.
 
 ---
 
@@ -285,7 +287,8 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
 | `allow_dev_auth` | `false` (in `cdk.json`) | `false` attaches the Cognito JWT authorizer to HTTP routes, requires a verified Cognito access token on WebSocket `$connect`, and ignores `X-ZeroTrace-Dev-Auth`. Pass `-c allow_dev_auth=true` only for local/dev stacks. |
 | `printTtlSec` | `60` | Default print-session TTL (`DEFAULT_PRINT_TTL_SEC`). |
 | `enableCloudVault` | `false` | `true` routes `POST /v1/presign/vault` (`[OPTIONAL]` cloud backup). |
-| `portalOrigins` | `http://localhost:8080` | Comma-separated browser origins allowed by CORS on the HTTP API (web portal). |
+| `portalOrigins` | `http://localhost:8080` | Comma-separated browser origins allowed by CORS on the HTTP API, on top of the hosted portal URL (always allowed). |
+| `kioskDownloadUrl` | *(empty)* | `https://` link the hosted portal's kiosk page offers as the download. Empty = "Download coming soon". |
 | `alarmEmail` | *(unset)* | Email subscribed to the alerts topic (also read from env `SHREDPRINT_ALARM_EMAIL`). Never commit an address. Unset = no subscriber, so pass it on every deploy that should keep it. |
 
 No `reserved_concurrent_executions` or provisioned concurrency anywhere (fresh accounts cap regional concurrency at 10).

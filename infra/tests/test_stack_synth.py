@@ -210,16 +210,23 @@ def test_receipt_signing_key_and_least_privilege() -> None:
     assert "GET /v1/receipts/public-key" in routes
 
 
+def _amplify_origin(template: dict) -> dict:
+    app_id = next(k for k, v in template["Resources"].items() if v["Type"] == "AWS::Amplify::App")
+    return {"Fn::Join": ["", ["https://main.", {"Fn::GetAtt": [app_id, "DefaultDomain"]}]]}
+
+
 def test_http_api_cors_for_web_portal() -> None:
-    api = _of_type(_synth(), "AWS::ApiGatewayV2::Api")
+    template = _synth()
+    api = _of_type(template, "AWS::ApiGatewayV2::Api")
     cors = next(a["Properties"]["CorsConfiguration"] for a in api if a["Properties"].get("ProtocolType") == "HTTP")
-    assert cors["AllowOrigins"] == ["http://localhost:8080"]
+    assert cors["AllowOrigins"] == ["http://localhost:8080", _amplify_origin(template)]
     assert set(cors["AllowMethods"]) == {"GET", "POST", "OPTIONS"}
     assert set(cors["AllowHeaders"]) == {"Authorization", "Content-Type"}
 
-    api = _of_type(_synth({"portalOrigins": "http://localhost:8080, https://main.example.amplifyapp.com"}), "AWS::ApiGatewayV2::Api")
+    template = _synth({"portalOrigins": "http://localhost:8080, https://portal.example.com"})
+    api = _of_type(template, "AWS::ApiGatewayV2::Api")
     cors = next(a["Properties"]["CorsConfiguration"] for a in api if a["Properties"].get("ProtocolType") == "HTTP")
-    assert cors["AllowOrigins"] == ["http://localhost:8080", "https://main.example.amplifyapp.com"]
+    assert cors["AllowOrigins"] == ["http://localhost:8080", "https://portal.example.com", _amplify_origin(template)]
     ws = next(a for a in api if a["Properties"].get("ProtocolType") == "WEBSOCKET")
     assert "CorsConfiguration" not in ws["Properties"]
 
@@ -294,3 +301,42 @@ def test_xray_tracing_everywhere_and_still_no_reserved_concurrency() -> None:
             assert "ReservedConcurrentExecutions" not in props
     sm = _of_type(template, "AWS::StepFunctions::StateMachine")[0]["Properties"]
     assert sm["TracingConfiguration"] == {"Enabled": True}
+
+
+def test_amplify_hosted_portal_and_deploy_least_privilege() -> None:
+    template = _synth()
+    apps = _of_type(template, "AWS::Amplify::App")
+    assert len(apps) == 1
+    app = apps[0]
+    assert app["DeletionPolicy"] == "Delete"
+    assert "Repository" not in app["Properties"], "manual deployments, no Git token"
+    assert "Strict-Transport-Security" in app["Properties"]["CustomHeaders"]
+    branches = _of_type(template, "AWS::Amplify::Branch")
+    assert len(branches) == 1 and branches[0]["Properties"]["BranchName"] == "main"
+    assert branches[0]["Properties"]["EnableAutoBuild"] is False
+
+    deployments = _of_type(template, "Custom::ShredPrintPortalDeployment")
+    assert len(deployments) == 1
+    props = deployments[0]["Properties"]
+    for key in ("API_URL", "USER_POOL_ID", "CLIENT_ID", "REGION", "KIOSK_DOWNLOAD_URL", "AssetBucket", "AssetKey"):
+        assert key in props
+    assert props["KIOSK_DOWNLOAD_URL"] == ""
+    assert any(k.startswith("WebPortalUrl") for k in template["Outputs"])
+
+    fns = {f["Properties"].get("Handler"): f["Properties"] for f in _of_type(template, "AWS::Lambda::Function")}
+    deploy_role = fns["portal_deploy_fn.handler.on_event"]["Role"]["Fn::GetAtt"][0]
+    amplify_by_role: dict[str, set[str]] = {}
+    for pol in _of_type(template, "AWS::IAM::Policy"):
+        for st in pol["Properties"]["PolicyDocument"]["Statement"]:
+            acts = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            for role in pol["Properties"].get("Roles", []):
+                amplify_by_role.setdefault(role["Ref"], set()).update(a for a in acts if a.startswith("amplify:"))
+    assert amplify_by_role[deploy_role] == {"amplify:CreateDeployment", "amplify:StartDeployment", "amplify:GetJob"}
+    others = {r: a for r, a in amplify_by_role.items() if r != deploy_role and a}
+    assert not others, f"only the portal deploy function may touch Amplify: {others}"
+
+    with_url = _synth({"kioskDownloadUrl": "https://example.com/kiosk.exe"})
+    props = _of_type(with_url, "Custom::ShredPrintPortalDeployment")[0]["Properties"]
+    assert props["KIOSK_DOWNLOAD_URL"] == "https://example.com/kiosk.exe"
+    with pytest.raises(ValueError):
+        _synth({"kioskDownloadUrl": "http://example.com/kiosk.exe"})

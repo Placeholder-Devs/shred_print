@@ -5,6 +5,7 @@ from pathlib import Path
 
 import aws_cdk as cdk
 from aws_cdk import (
+    aws_amplify as amplify,
     aws_apigatewayv2 as apigwv2,
     aws_apigatewayv2_authorizers as apigwv2_authorizers,
     aws_apigatewayv2_integrations as apigwv2_integrations,
@@ -20,11 +21,13 @@ from aws_cdk import (
     aws_location as location,
     aws_logs as logs,
     aws_s3 as s3,
+    aws_s3_assets as s3_assets,
     aws_sns as sns,
     aws_sns_subscriptions as sns_subs,
     aws_sqs as sqs,
     aws_stepfunctions as sfn,
     aws_stepfunctions_tasks as sfn_tasks,
+    custom_resources as cr,
 )
 from constructs import Construct
 
@@ -38,6 +41,24 @@ _LAMBDA_ASSET_EXCLUDES = [
     ".pytest_cache",
 ]
 
+# web-portal/ files that are not part of the hosted site. config.js is left out
+# because the deploy step writes a hosted one from live stack values.
+_PORTAL_ASSET_EXCLUDES = ["config.js", "tests", "README.md", ".gitkeep", "**/.DS_Store"]
+# Security headers Amplify adds to every response (each page also has its own CSP).
+_PORTAL_CUSTOM_HEADERS = """customHeaders:
+  - pattern: '**'
+    headers:
+      - key: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - key: X-Content-Type-Options
+        value: nosniff
+      - key: X-Frame-Options
+        value: DENY
+      - key: Referrer-Policy
+        value: no-referrer
+"""
+_PORTAL_BRANCH = "main"
+
 
 class ZeroTraceStack(cdk.Stack):
     """Core ZeroTrace serverless stack: S3, DynamoDB, zipped Python Lambdas, HTTP + WS APIs.
@@ -49,7 +70,10 @@ class ZeroTraceStack(cdk.Stack):
       - ``enableCloudVault`` (default ``false``): [OPTIONAL] encrypted S3 ``vault/``
         backup. Off by default (Phone-Only Vault).
       - ``portalOrigins`` (default ``http://localhost:8080``): comma-separated browser
-        origins allowed by CORS on the HTTP API (the web portal).
+        origins allowed by CORS on the HTTP API, on top of the hosted portal's own
+        Amplify URL (always allowed).
+      - ``kioskDownloadUrl`` (default empty): ``https://`` link the hosted portal's
+        kiosk page offers as the download. Empty = "Download coming soon".
       - ``alarmEmail`` (or env ``SHREDPRINT_ALARM_EMAIL``): email subscribed to the
         alerts topic. Never commit an address; unset = topic without subscribers.
 
@@ -72,6 +96,9 @@ class ZeroTraceStack(cdk.Stack):
             ).split(",")
             if o.strip()
         ]
+        kiosk_download_url = str(self.node.try_get_context("kioskDownloadUrl") or "").strip()
+        if kiosk_download_url and not kiosk_download_url.startswith("https://"):
+            raise ValueError("kioskDownloadUrl must be an https:// link")
         alarm_email = str(
             self.node.try_get_context("alarmEmail") or os.environ.get("SHREDPRINT_ALARM_EMAIL", "")
         ).strip()
@@ -250,6 +277,27 @@ class ZeroTraceStack(cdk.Stack):
 
         shredder = self._add_shredder(table, bucket, lambda_code, receipt_key, metrics_namespace)
 
+        # Amplify Hosting for web-portal/ (manual deployments, no Git connection).
+        portal_app = amplify.CfnApp(
+            self,
+            "WebPortalApp",
+            name=f"{self.stack_name}-portal",
+            description="Shred Print web portal (deletion audit, kiosk download)",
+            platform="WEB",
+            custom_headers=_PORTAL_CUSTOM_HEADERS,
+        )
+        portal_app.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
+        portal_branch = amplify.CfnBranch(
+            self,
+            "WebPortalBranch",
+            app_id=portal_app.attr_app_id,
+            branch_name=_PORTAL_BRANCH,
+            stage="PRODUCTION",
+            enable_auto_build=False,
+        )
+        portal_branch.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
+        portal_url = f"https://{_PORTAL_BRANCH}.{portal_app.attr_default_domain}"
+
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
             self,
@@ -258,7 +306,7 @@ class ZeroTraceStack(cdk.Stack):
             # Lets the web portal call the API from a browser. API Gateway answers
             # the OPTIONS preflight itself, before the JWT authorizer runs.
             cors_preflight=apigwv2.CorsPreflightOptions(
-                allow_origins=portal_origins,
+                allow_origins=portal_origins + [portal_url],
                 allow_methods=[
                     apigwv2.CorsHttpMethod.GET,
                     apigwv2.CorsHttpMethod.POST,
@@ -373,6 +421,20 @@ class ZeroTraceStack(cdk.Stack):
         cdk.CfnOutput(self, "ReceiptKeyArn", value=receipt_key.key_arn)
         cdk.CfnOutput(self, "GeofenceCollectionName", value=geofences.collection_name)
 
+        self._add_portal_deployment(
+            portal_app=portal_app,
+            portal_branch=portal_branch,
+            lambda_code=lambda_code,
+            config={
+                "API_URL": http_api.api_endpoint,
+                "USER_POOL_ID": auth.user_pool.user_pool_id,
+                "CLIENT_ID": auth.user_pool_client.user_pool_client_id,
+                "REGION": self.region,
+                "KIOSK_DOWNLOAD_URL": kiosk_download_url,
+            },
+        )
+        cdk.CfnOutput(self, "WebPortalUrl", value=portal_url)
+
         self._add_monitoring(
             functions={
                 "ApiFn": api_fn,
@@ -385,6 +447,74 @@ class ZeroTraceStack(cdk.Stack):
             metrics_namespace=metrics_namespace,
             alarm_email=alarm_email,
         )
+
+    def _add_portal_deployment(
+        self,
+        *,
+        portal_app: amplify.CfnApp,
+        portal_branch: amplify.CfnBranch,
+        lambda_code: _lambda.Code,
+        config: dict,
+    ) -> None:
+        """Publish web-portal/ to the Amplify branch on every deploy that changes it.
+
+        A custom resource zips the site (CDK asset), adds a hosted config.js with
+        live values (USE_FAKE_DATA false) and waits until Amplify reports it live.
+        """
+        portal_dir = str((Path(__file__).resolve().parent.parent / "web-portal").resolve())
+        site = s3_assets.Asset(self, "WebPortalSite", path=portal_dir, exclude=_PORTAL_ASSET_EXCLUDES)
+
+        deploy_log_group = logs.LogGroup(
+            self,
+            "PortalDeployFnLogGroup",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+        deploy_fn = _lambda.Function(
+            self,
+            "PortalDeployFn",
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="portal_deploy_fn.handler.on_event",
+            code=lambda_code,
+            memory_size=256,
+            timeout=cdk.Duration.minutes(5),
+            log_group=deploy_log_group,
+            tracing=_lambda.Tracing.ACTIVE,
+        )
+        site.grant_read(deploy_fn)
+        deploy_fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["amplify:CreateDeployment", "amplify:StartDeployment", "amplify:GetJob"],
+                resources=[portal_branch.attr_arn, f"{portal_branch.attr_arn}/jobs/*"],
+            )
+        )
+
+        provider_log_group = logs.LogGroup(
+            self,
+            "PortalDeployProviderLogGroup",
+            retention=logs.RetentionDays.ONE_WEEK,
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+        provider = cr.Provider(
+            self,
+            "PortalDeployProvider",
+            on_event_handler=deploy_fn,
+            log_group=provider_log_group,
+        )
+        deployment = cdk.CustomResource(
+            self,
+            "WebPortalDeployment",
+            service_token=provider.service_token,
+            resource_type="Custom::ShredPrintPortalDeployment",
+            properties={
+                "AppId": portal_app.attr_app_id,
+                "BranchName": portal_branch.branch_name,
+                "AssetBucket": site.s3_bucket_name,
+                "AssetKey": site.s3_object_key,
+                **config,
+            },
+        )
+        deployment.node.add_dependency(portal_branch)
 
     def _add_shredder(
         self,
