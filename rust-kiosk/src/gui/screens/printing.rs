@@ -109,25 +109,24 @@ pub fn show(ui: &mut egui::Ui, state: &PrintingState) {
                 state.view.buffer_addr_hex,
                 theme::format_bytes_commas(state.view.byte_len)
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(
                     RichText::new(meta_line)
                         .font(FontId::monospace(14.0))
                         .color(theme::INK2),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if state.view.buffer_pinned {
-                        theme::tag_pill(ui, "Buffer pinned", theme::OK, theme::OK_BG);
-                    } else {
-                        theme::tag_pill(ui, "Buffer not pinned", theme::WARN, theme::WARN_BG);
-                    }
-                    if state.view.key_pinned {
-                        theme::tag_pill(ui, "Key pinned", theme::OK, theme::OK_BG);
-                    } else {
-                        theme::tag_pill(ui, "Key not pinned", theme::WARN, theme::WARN_BG);
-                    }
-                });
+                if state.view.key_pinned {
+                    theme::tag_pill(ui, "Key pinned", theme::OK, theme::OK_BG);
+                } else {
+                    theme::tag_pill(ui, "Key not pinned", theme::WARN, theme::WARN_BG);
+                }
+                if state.view.buffer_pinned {
+                    theme::tag_pill(ui, "Buffer pinned", theme::OK, theme::OK_BG);
+                } else {
+                    theme::tag_pill(ui, "Buffer not pinned", theme::WARN, theme::WARN_BG);
+                }
             });
         })
         .response

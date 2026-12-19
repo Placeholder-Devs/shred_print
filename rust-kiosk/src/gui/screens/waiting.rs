@@ -145,8 +145,8 @@ pub fn show(ui: &mut egui::Ui, state: &WaitingState) -> WaitingAction {
                 } else {
                     "left to approve"
                 };
-                ui.vertical(|ui| {
-                    ui.add_space(58.0);
+                ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
+                    ui.add_space(0.0);
                     ui.label(
                         RichText::new(suffix)
                             .font(FontId::proportional(18.0))
@@ -171,8 +171,9 @@ pub fn show(ui: &mut egui::Ui, state: &WaitingState) -> WaitingAction {
 
             ui.add_space(32.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing.y = 10.0;
                 let cancel_resp =
                     theme::secondary_button(ui, "Cancel", Some("Esc"), cancel_allowed);
                 if cancel_resp.clicked() && cancel_allowed {

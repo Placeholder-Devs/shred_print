@@ -304,10 +304,15 @@ fn action_button(
             );
         }
 
+        let press_offset = if enabled && response.is_pointer_button_down_on() {
+            1.0
+        } else {
+            0.0
+        };
         let label_galley = painter.layout_no_wrap(label.to_owned(), label_font, fg);
         let label_pos = pos2(
             rect.min.x + pad_left,
-            rect.center().y - label_galley.size().y * 0.5,
+            rect.center().y - label_galley.size().y * 0.5 + press_offset,
         );
         let label_right = label_pos.x + label_galley.size().x;
         painter.galley(label_pos, label_galley, fg);
@@ -315,7 +320,7 @@ fn action_button(
         if let Some(hint) = key_hint {
             let hint_galley = painter.layout_no_wrap(hint.to_owned(), hint_font, badge_fg);
             let badge_x = label_right + hint_gap;
-            let badge_y = rect.center().y - badge_height * 0.5;
+            let badge_y = rect.center().y - badge_height * 0.5 + press_offset;
             let badge_rect = Rect::from_min_size(
                 pos2(badge_x, badge_y),
                 vec2(hint_galley.size().x + badge_pad_x * 2.0, badge_height),
@@ -337,24 +342,19 @@ fn action_button(
     response
 }
 
-/// Top-bar status chip: 1 px border, 4 px radius, 5x10 px padding, 8 px dot + 15 px text.
-pub fn status_chip(ui: &mut Ui, dot_color: Color32, text: &str) {
+/// Top-bar status chip: 1 px border, 4 px radius, 5x10 px padding, 15 px text.
+pub fn status_chip(ui: &mut Ui, _dot_color: Color32, text: &str) {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(CornerRadius::same(CHIP_RADIUS))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                ui.label(
-                    RichText::new(text)
-                        .font(FontId::proportional(15.0))
-                        .color(INK),
-                );
-            });
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::proportional(15.0))
+                    .color(INK),
+            );
         });
 }
 

@@ -235,10 +235,13 @@ pub fn show(ui: &mut egui::Ui, state: &WipedState) -> WipedAction {
                 shown,
                 theme::format_bytes_commas(state.telemetry.wiped_bytes)
             );
-            ui.label(
-                RichText::new(caption)
-                    .font(FontId::monospace(14.0))
-                    .color(theme::INK2),
+            ui.add(
+                Label::new(
+                    RichText::new(caption)
+                        .font(FontId::monospace(14.0))
+                        .color(theme::INK2),
+                )
+                .wrap(),
             );
         })
         .response
@@ -318,14 +321,15 @@ pub fn show(ui: &mut egui::Ui, state: &WipedState) -> WipedAction {
             );
 
             ui.add_space(22.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
                 if theme::primary_button(ui, "Next customer", Some("Enter"), true).clicked() {
                     action = WipedAction::NextCustomer;
                 }
                 ui.label(
                     RichText::new(format!("in {secs_left} s"))
-                        .font(FontId::proportional(16.0))
+                        .font(FontId::monospace(16.0))
                         .color(theme::INK2),
                 );
             });

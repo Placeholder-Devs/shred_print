@@ -636,11 +636,11 @@ impl ShredPrintApp {
         let mut open_printer = false;
         let mut open_settings = false;
         let shop_name = self.gui_config.shop_name.clone();
-        let (printer_dot, printer_text) = self.printer_chip_display();
-        let (conn_dot, conn_text) = match self.conn_status {
-            ConnectionStatus::Online => (theme::OK, "Online"),
-            ConnectionStatus::SigningIn => (theme::WARN, "Signing in…"),
-            ConnectionStatus::Offline => (theme::BAD, "Offline"),
+        let printer_text = self.printer_chip_display();
+        let conn_text = match self.conn_status {
+            ConnectionStatus::Online => "Online",
+            ConnectionStatus::SigningIn => "Signing in…",
+            ConnectionStatus::Offline => "Offline",
         };
         let clock_text = Local::now().format("%H:%M").to_string();
 
@@ -690,20 +690,30 @@ impl ShredPrintApp {
 
                         // Settings button (small, off main path)
                         if can_open_settings
-                            && draw_clickable_text_chip(ui, "settings_chip", "Settings")
+                            && draw_clickable_text_chip(
+                                ui,
+                                "settings_chip",
+                                "Settings",
+                                Some("Shop name, printer, text size, and demo mode"),
+                            )
                         {
                             open_settings = true;
                         }
 
                         // Connection chip
-                        theme::status_chip(ui, conn_dot, conn_text);
+                        theme::status_chip(ui, theme::INK, conn_text);
 
                         // Clickable Printer chip
+                        let printer_tip = if can_open_printer {
+                            Some("Click to check or change the shop printer")
+                        } else {
+                            None
+                        };
                         if draw_clickable_status_chip(
                             ui,
-                            printer_dot,
                             &printer_text,
                             can_open_printer,
+                            printer_tip,
                         ) {
                             open_printer = true;
                         }
@@ -735,25 +745,12 @@ impl ShredPrintApp {
         self.screen = Screen::Settings;
     }
 
-    fn printer_chip_display(&self) -> (Color32, String) {
+    fn printer_chip_display(&self) -> String {
         match (&self.printer, self.printer_reachable) {
-            (Some(info), Some(true)) => (
-                theme::OK,
-                format!("{} · {}", info.name, info.class.as_wire_str()),
-            ),
-            (Some(info), Some(false)) => (
-                theme::BAD,
-                format!("{} · {}", info.name, info.class.as_wire_str()),
-            ),
-            (Some(info), None) => (
-                theme::WARN,
-                format!("{} · {}", info.name, info.class.as_wire_str()),
-            ),
-            (None, Some(false)) => (theme::BAD, "Printer unreachable".to_owned()),
-            (None, _) if self.auto_probe_in_flight => {
-                (theme::WARN, "Checking printer…".to_owned())
-            }
-            (None, _) => (theme::WARN, "No printer selected".to_owned()),
+            (Some(info), _) => format!("{} · {}", info.name, info.class.as_wire_str()),
+            (None, Some(false)) => "Printer unreachable".to_owned(),
+            (None, _) if self.auto_probe_in_flight => "Checking printer…".to_owned(),
+            (None, _) => "No printer selected".to_owned(),
         }
     }
 
@@ -775,6 +772,41 @@ impl ShredPrintApp {
                 let (bar_rect, _) = ui.allocate_exact_size(vec2(total_width, bar_height), Sense::hover());
                 let painter = ui.painter();
 
+                let circle_radius = 12.0;
+                let gap = 10.0;
+                let mut groups: Vec<(f32, f32, f32)> = Vec::with_capacity(STEP_LABELS.len());
+                for (idx, label) in STEP_LABELS.iter().enumerate() {
+                    let x0 = bar_rect.min.x + idx as f32 * col_width;
+                    let col_rect =
+                        Rect::from_min_size(pos2(x0, bar_rect.min.y), vec2(col_width, bar_height));
+                    let galley = painter.layout_no_wrap(
+                        (*label).to_owned(),
+                        FontId::proportional(16.0),
+                        theme::INK,
+                    );
+                    let group_width = circle_radius * 2.0 + gap + galley.size().x;
+                    let group_left = col_rect.center().x - group_width * 0.5;
+                    groups.push((group_left, group_left + group_width, col_rect.center().y - 1.0));
+                }
+
+                // Connecting track segments between steps (Uniform Connectedness + Goal-Gradient).
+                for idx in 0..STEP_LABELS.len().saturating_sub(1) {
+                    let line_start = groups[idx].1 + 14.0;
+                    let line_end = groups[idx + 1].0 - 14.0;
+                    if line_end > line_start {
+                        let y = groups[idx].2;
+                        let conn_color = if matches!(steps[idx], StepVisual::Done) {
+                            theme::INK
+                        } else {
+                            theme::LINE
+                        };
+                        painter.line_segment(
+                            [pos2(line_start, y), pos2(line_end, y)],
+                            Stroke::new(1.5, conn_color),
+                        );
+                    }
+                }
+
                 for (idx, (label, state)) in STEP_LABELS.iter().zip(steps.iter()).enumerate() {
                     let x0 = bar_rect.min.x + idx as f32 * col_width;
                     let col_rect = Rect::from_min_size(pos2(x0, bar_rect.min.y), vec2(col_width, bar_height));
@@ -786,11 +818,8 @@ impl ShredPrintApp {
                     let font = FontId::proportional(16.0);
                     let galley = painter.layout_no_wrap((*label).to_owned(), font, text_color);
 
-                    let circle_radius = 12.0;
-                    let gap = 10.0;
-                    let group_width = circle_radius * 2.0 + gap + galley.size().x;
-                    let group_left = col_rect.center().x - group_width * 0.5;
-                    let center = pos2(group_left + circle_radius, col_rect.center().y - 1.0);
+                    let group_left = groups[idx].0;
+                    let center = pos2(group_left + circle_radius, groups[idx].2);
 
                     match state {
                         StepVisual::Done => {
@@ -867,10 +896,11 @@ impl ShredPrintApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let text_font = FontId::proportional(15.0);
+                    let count_font = FontId::monospace(15.0);
                     ui.label(RichText::new("Today ").font(text_font.clone()).color(theme::INK2));
                     ui.label(
                         RichText::new(printed.to_string())
-                            .font(text_font.clone())
+                            .font(count_font.clone())
                             .strong()
                             .color(theme::INK),
                     );
@@ -881,7 +911,7 @@ impl ShredPrintApp {
                     );
                     ui.label(
                         RichText::new(cancelled.to_string())
-                            .font(text_font.clone())
+                            .font(count_font.clone())
                             .strong()
                             .color(theme::INK),
                     );
@@ -892,7 +922,7 @@ impl ShredPrintApp {
                     );
                     ui.label(
                         RichText::new(expired.to_string())
-                            .font(text_font.clone())
+                            .font(count_font)
                             .strong()
                             .color(theme::INK),
                     );
@@ -937,12 +967,31 @@ impl ShredPrintApp {
     fn draw_stage(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let stage_frame = Frame::new()
             .fill(theme::PAPER)
-            .inner_margin(Margin::symmetric(40, 30))
+            .inner_margin(Margin::ZERO)
             .shadow(Shadow::NONE);
+        let scroll_id = match self.screen {
+            Screen::SignIn => "scroll_sign_in",
+            Screen::PrinterSetup => "scroll_printer_setup",
+            Screen::CodeEntry => "scroll_code_entry",
+            Screen::Waiting => "scroll_waiting",
+            Screen::Printing => "scroll_printing",
+            Screen::Wiped => "scroll_wiped",
+            Screen::Error => "scroll_error",
+            Screen::Settings => "scroll_settings",
+        };
 
         CentralPanel::default_margins()
             .frame(stage_frame)
-            .show(ui, |ui| match self.screen {
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .fill(theme::PAPER)
+                            .inner_margin(Margin::symmetric(40, 30))
+                            .shadow(Shadow::NONE)
+                            .show(ui, |ui| match self.screen {
                 Screen::SignIn => {
                     match sign_in::show(ui, &mut self.sign_in_state) {
                         SignInAction::None => {}
@@ -1065,6 +1114,8 @@ impl ShredPrintApp {
                         }
                     }
                 },
+                            });
+                    });
             });
     }
 
@@ -1126,7 +1177,12 @@ impl Drop for ShredPrintApp {
     }
 }
 
-fn draw_clickable_text_chip(ui: &mut Ui, id_salt: &str, text: &str) -> bool {
+fn draw_clickable_text_chip(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &str,
+    tooltip: Option<&str>,
+) -> bool {
     let inner = Frame::new()
         .fill(theme::CARD)
         .stroke(Stroke::new(1.0, theme::LINE))
@@ -1139,11 +1195,14 @@ fn draw_clickable_text_chip(ui: &mut Ui, id_salt: &str, text: &str) -> bool {
                     .color(theme::INK),
             );
         });
-    let resp = ui.interact(
+    let mut resp = ui.interact(
         inner.response.rect,
         ui.make_persistent_id(id_salt),
         Sense::click(),
     );
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter().rect_stroke(
@@ -1158,9 +1217,9 @@ fn draw_clickable_text_chip(ui: &mut Ui, id_salt: &str, text: &str) -> bool {
 
 fn draw_clickable_status_chip(
     ui: &mut Ui,
-    dot_color: Color32,
     text: &str,
     clickable: bool,
+    tooltip: Option<&str>,
 ) -> bool {
     let sense = if clickable {
         Sense::click()
@@ -1173,19 +1232,17 @@ fn draw_clickable_status_chip(
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
-                ui.label(
-                    RichText::new(text)
-                        .font(FontId::proportional(15.0))
-                        .color(theme::INK),
-                );
-            });
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::proportional(15.0))
+                    .color(theme::INK),
+            );
         });
 
-    let resp = ui.interact(inner.response.rect, ui.make_persistent_id("printer_chip"), sense);
+    let mut resp = ui.interact(inner.response.rect, ui.make_persistent_id("printer_chip"), sense);
+    if let Some(tip) = tooltip {
+        resp = resp.on_hover_text(tip);
+    }
     if clickable && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter().rect_stroke(

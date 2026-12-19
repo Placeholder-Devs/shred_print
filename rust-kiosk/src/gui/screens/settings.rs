@@ -311,9 +311,9 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
                     );
                     enter_in_shop = shop_resp.lost_focus() && enter_pressed;
 
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
                     section_divider(ui);
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
 
                     // Printer row (read-only summary + button to open Screen 2.2)
                     ui.horizontal(|ui| {
@@ -354,9 +354,9 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
                         });
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
                     section_divider(ui);
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
 
                     // Text size selector
                     let current_size = sanitize_text_size(state.text_size_pct);
@@ -380,9 +380,9 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
                         });
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
                     section_divider(ui);
-                    ui.add_space(14.0);
+                    ui.add_space(20.0);
 
                     toggle_row(
                         ui,
@@ -401,10 +401,11 @@ pub fn show(ui: &mut Ui, state: &mut SettingsState) -> SettingsAction {
                         demo_mode_notice(ui);
                     }
 
-                    ui.add_space(20.0);
+                    ui.add_space(24.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.y = 10.0;
                         if primary_button(ui, "Save settings", Some("Enter"), true).clicked() {
                             action = SettingsAction::Save(state.to_update());
                         }
