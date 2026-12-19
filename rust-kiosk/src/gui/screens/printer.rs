@@ -13,6 +13,7 @@ use crate::gui::theme::{
     secondary_button, tag_pill, BAD, CARD, INK, INK2, LINE, OK, OK_BG, PAPER, WARN, WARN_BG,
     WIPED_BG,
 };
+use crate::ipp::PrinterTlsMode;
 use crate::types::{PrinterClass, PrinterInfo};
 
 const CARD_GAP: f32 = 28.0;
@@ -25,6 +26,9 @@ pub struct PrinterSetupState {
     pub uri_input: String,
     pub probing: bool,
     pub probed: Option<PrinterInfo>,
+    pub pinned_cert_sha256: Option<String>,
+    pub observed_cert_sha256: Option<String>,
+    pub tls_mode: Option<PrinterTlsMode>,
     pub error: Option<ErrorView>,
     pub can_cancel_back: bool,
 }
@@ -36,6 +40,9 @@ impl PrinterSetupState {
             uri_input: initial_uri,
             probing: false,
             probed: None,
+            pinned_cert_sha256: None,
+            observed_cert_sha256: None,
+            tls_mode: None,
             error: None,
             can_cancel_back,
         }
@@ -47,6 +54,7 @@ pub enum PrinterSetupAction {
     None,
     Probe { uri: String },
     UsePrinter(PrinterInfo),
+    ClearPin,
     Back,
 }
 
@@ -215,6 +223,8 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                     // Editing the URI invalidates the previous probe so stale info cannot be saved.
                     if uri_resp.changed() {
                         state.probed = None;
+                        state.observed_cert_sha256 = None;
+                        state.tls_mode = None;
                         state.error = None;
                     }
 
@@ -361,6 +371,72 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                             )
                             .wrap(),
                         );
+
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("Link security")
+                                .font(FontId::proportional(15.0))
+                                .color(INK2),
+                        );
+                        ui.add_space(6.0);
+                        let effective_mode = state.tls_mode.unwrap_or_else(|| {
+                            crate::ipp::determine_printer_tls_mode(
+                                &info.uri,
+                                state.pinned_cert_sha256.as_deref(),
+                            )
+                        });
+                        match effective_mode {
+                            PrinterTlsMode::IppsPinned => {
+                                tag_pill(ui, "Encrypted (TLS pinned)", OK, OK_BG);
+                            }
+                            PrinterTlsMode::IppsUnpinned => {
+                                tag_pill(ui, "Encrypted (unpinned)", WARN, WARN_BG);
+                            }
+                            PrinterTlsMode::IppPlaintext => {
+                                tag_pill(ui, "Unencrypted (IPP)", WARN, WARN_BG);
+                            }
+                        }
+
+                        let display_fp = state
+                            .observed_cert_sha256
+                            .as_deref()
+                            .or(state.pinned_cert_sha256.as_deref());
+                        if let Some(fp) = display_fp {
+                            let short = if fp.len() > 24 {
+                                format!("{}…{}", &fp[..12], &fp[fp.len() - 12..])
+                            } else {
+                                fp.to_owned()
+                            };
+                            ui.add_space(8.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("SHA-256: {short}"))
+                                        .font(FontId::monospace(13.0))
+                                        .color(INK2),
+                                )
+                                .wrap(),
+                            );
+                            if effective_mode == PrinterTlsMode::IppsUnpinned {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(
+                                            "Saved as pinned when you choose Use this printer.",
+                                        )
+                                        .font(FontId::proportional(13.0))
+                                        .color(INK2),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+
+                        if state.pinned_cert_sha256.is_some() {
+                            ui.add_space(10.0);
+                            if secondary_button(ui, "Clear pin", None, !state.probing).clicked() {
+                                action = PrinterSetupAction::ClearPin;
+                            }
+                        }
 
                         ui.add_space(20.0);
                         draw_divider(ui, inner_w);

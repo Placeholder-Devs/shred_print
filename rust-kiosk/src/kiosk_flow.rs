@@ -14,8 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cognito::{load_credentials, sign_in_password, CognitoError, CognitoTokens};
 use crate::ipp::{
-    detect_document_format, print_locked_buffer_with_plan, probe_printer_with_plan,
-    resolve_ipp_http_url, IppError, PrintJobResult, PrintOptions, PrintPlan,
+    detect_document_format, determine_printer_tls_mode, print_locked_buffer_with_plan,
+    probe_printer_with_plan_pinned, resolve_ipp_http_url, IppError, PrintJobResult, PrintOptions,
+    PrintPlan,
 };
 use crate::kwrap::{KioskKeypair, KwrapError};
 use crate::pickup::{
@@ -108,6 +109,7 @@ pub enum KioskEvent {
     },
     PubkeySent {
         key_pinned: bool,
+        sas: String,
     },
     WaitingForApproval {
         timeout: Duration,
@@ -189,15 +191,31 @@ async fn probe_or_fallback_printer(
     printer_uri: &str,
     allow_local_mock_ipp: bool,
     allow_unknown_printer: bool,
+    pinned_cert_sha256: Option<&str>,
 ) -> Result<(PrinterInfo, PrintPlan), KioskFlowError> {
     // Always enforce the printer allowlist/URI rules first; never fall back on rejected targets.
     let (_, canonical_ipp_uri) = resolve_ipp_http_url(printer_uri, allow_local_mock_ipp)?;
-    match probe_printer_with_plan(http, printer_uri, allow_local_mock_ipp).await {
+    match probe_printer_with_plan_pinned(
+        http,
+        printer_uri,
+        allow_local_mock_ipp,
+        pinned_cert_sha256,
+    )
+    .await
+    {
         Ok(pair) => Ok(pair),
         Err(err) => {
             if allow_unknown_printer
-                && !matches!(err, IppError::Allowlist(_) | IppError::InvalidUri { .. })
+                && !matches!(
+                    err,
+                    IppError::Allowlist(_)
+                        | IppError::InvalidUri { .. }
+                        | IppError::CertPinMismatch { .. }
+                )
             {
+                let mut plan = PrintPlan::default();
+                plan.pinned_cert_sha256 = pinned_cert_sha256.map(str::to_string);
+                plan.tls_mode = determine_printer_tls_mode(&canonical_ipp_uri, pinned_cert_sha256);
                 Ok((
                     PrinterInfo {
                         name: canonical_ipp_uri.clone(),
@@ -206,7 +224,7 @@ async fn probe_or_fallback_printer(
                         make_and_model: None,
                         supported_formats: Vec::new(),
                     },
-                    PrintPlan::default(),
+                    plan,
                 ))
             } else {
                 Err(err.into())
@@ -251,6 +269,7 @@ where
     // 1. Validate allowlist always; reuse pre-probed info when supplied, otherwise probe now.
     //    Either way the print plan (encrypted endpoint, in-RAM raster) is read from the printer
     //    here, before the pickup code is used up.
+    let pinned_cert = config.pinned_printer_cert_sha256.as_deref();
     let (printer, plan) = match pre_probed_printer {
         Some(info) => {
             if let Err(err) = resolve_ipp_http_url(&opts.printer_uri, opts.allow_local_mock_ipp) {
@@ -260,12 +279,31 @@ where
                     print_used_up: false,
                 });
             }
-            // A failed refresh keeps the pre-probed info and the safe default plan
-            // (document sent unchanged over the configured URI).
-            let plan = probe_printer_with_plan(http, &opts.printer_uri, opts.allow_local_mock_ipp)
-                .await
-                .map(|(_, plan)| plan)
-                .unwrap_or_default();
+            // Refresh the print plan (encrypted endpoint, pin check, in-RAM raster) before
+            // the pickup code is used up. A certificate pin mismatch MUST hard-fail.
+            let plan = match probe_printer_with_plan_pinned(
+                http,
+                &opts.printer_uri,
+                opts.allow_local_mock_ipp,
+                pinned_cert,
+            )
+            .await
+            {
+                Ok((_, plan)) => plan,
+                Err(err @ IppError::CertPinMismatch { .. }) => {
+                    return Err(KioskJobFailure {
+                        stage: KioskStage::PrinterProbe,
+                        error: err.into(),
+                        print_used_up: false,
+                    });
+                }
+                Err(_) => {
+                    let mut fallback = PrintPlan::default();
+                    fallback.pinned_cert_sha256 = pinned_cert.map(str::to_string);
+                    fallback.tls_mode = determine_printer_tls_mode(&opts.printer_uri, pinned_cert);
+                    fallback
+                }
+            };
             (info.clone(), plan)
         }
         None => match probe_or_fallback_printer(
@@ -273,6 +311,7 @@ where
             &opts.printer_uri,
             opts.allow_local_mock_ipp,
             opts.allow_unknown_printer,
+            pinned_cert,
         )
         .await
         {
@@ -361,8 +400,9 @@ where
         session_id: paired.session_id.clone(),
     });
 
-    // 5. Publish pk_kiosk_b64 + printer class/name to owner.
+    // 5. Publish pk_kiosk_b64 + printer class/name + printer_tls_mode to owner, and derive SAS.
     let pk_b64 = keypair.public_key_b64();
+    let sas = keypair.sas(&paired.session_id);
     let pubkey_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -374,7 +414,7 @@ where
                 print_used_up: false,
             });
         }
-        res = ws.send_kiosk_pubkey(&pk_b64, &printer) => res,
+        res = ws.send_kiosk_pubkey_with_tls(&pk_b64, &printer, Some(plan.tls_mode)) => res,
     };
     if let Err(err) = pubkey_res {
         keypair.wipe_secret();
@@ -385,7 +425,7 @@ where
             print_used_up: false,
         });
     }
-    on_event(KioskEvent::PubkeySent { key_pinned });
+    on_event(KioskEvent::PubkeySent { key_pinned, sas });
 
     let timeout = Duration::from_secs(opts.approval_timeout_secs);
     on_event(KioskEvent::WaitingForApproval { timeout });
@@ -640,12 +680,13 @@ pub async fn run_kiosk_session_with_output<W: Write>(
     drop(creds);
     let _ = writeln!(out, "KIOSK_SUB={}", tokens.sub);
 
-    // 2. Probe IPP printer on port 631 (allowlist enforced).
+    // 2. Probe IPP printer on port 631 (allowlist & optional TLS pin enforced).
     let (printer, _plan) = probe_or_fallback_printer(
         &http,
         &opts.printer_uri,
         opts.allow_local_mock_ipp,
         opts.allow_unknown_printer,
+        config.pinned_printer_cert_sha256.as_deref(),
     )
     .await?;
     let _ = writeln!(
@@ -668,8 +709,8 @@ pub async fn run_kiosk_session_with_output<W: Write>(
             KioskEvent::Paired { session_id } => {
                 let _ = writeln!(out, "SESSION_PAIRED={session_id}");
             }
-            KioskEvent::PubkeySent { key_pinned } => {
-                let _ = writeln!(out, "KEYPAIR_READY=true KEY_PINNED={key_pinned}");
+            KioskEvent::PubkeySent { key_pinned, sas } => {
+                let _ = writeln!(out, "KEYPAIR_READY=true KEY_PINNED={key_pinned} SAS={sas}");
             }
             KioskEvent::WaitingForApproval { timeout } => {
                 let _ = writeln!(out, "WAITING_FOR_APPROVAL timeout={}s", timeout.as_secs());

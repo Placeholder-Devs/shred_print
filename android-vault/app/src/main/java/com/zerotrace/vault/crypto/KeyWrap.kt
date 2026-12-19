@@ -2,6 +2,7 @@ package com.zerotrace.vault.crypto
 
 import org.bouncycastle.math.ec.rfc7748.X25519
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Base64
@@ -33,6 +34,8 @@ object KeyWrap {
     const val TAG_BITS = 128
     const val BLOB_BYTES = 1 + KEY_BYTES + NONCE_BYTES + KEY_BYTES + 16 // 93
     val INFO: ByteArray = "flashpaper/kwrap/v1".toByteArray(StandardCharsets.US_ASCII)
+    val SAS_DOMAIN: ByteArray = "shredprint/sas/v1|".toByteArray(StandardCharsets.UTF_8)
+    const val SAS_ALPHABET: String = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
     private val secureRandom = SecureRandom()
 
@@ -66,6 +69,45 @@ object KeyWrap {
         }
         if (pk.size != KEY_BYTES) throw KeyWrapException("pk_kiosk must be $KEY_BYTES bytes, got ${pk.size}")
         return pk
+    }
+
+    /**
+     * Derives the 6-character visual Short Authentication String (SAS) formatted as `XXX-XXX`
+     * from `session_id` and the kiosk's raw 32-byte X25519 public key `pk_kiosk`:
+     *
+     * ```
+     * digest = SHA-256("shredprint/sas/v1|" || session_id || "|" || pk_kiosk)
+     * ```
+     *
+     * First 30 bits MSB-first mapped to Crockford Base32 (excludes I, L, O, U).
+     */
+    fun deriveSas(sessionId: String, pkKiosk: ByteArray): String {
+        require(pkKiosk.size == KEY_BYTES) { "pk_kiosk must be $KEY_BYTES bytes, got ${pkKiosk.size}" }
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(SAS_DOMAIN)
+        md.update(sessionId.toByteArray(StandardCharsets.UTF_8))
+        md.update("|".toByteArray(StandardCharsets.UTF_8))
+        md.update(pkKiosk)
+        val digest = md.digest()
+
+        val v = ((digest[0].toInt() and 0xFF) shl 24) or
+            ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or
+            (digest[3].toInt() and 0xFF)
+
+        val chars = CharArray(6)
+        chars[0] = SAS_ALPHABET[(v ushr 27) and 0x1F]
+        chars[1] = SAS_ALPHABET[(v ushr 22) and 0x1F]
+        chars[2] = SAS_ALPHABET[(v ushr 17) and 0x1F]
+        chars[3] = SAS_ALPHABET[(v ushr 12) and 0x1F]
+        chars[4] = SAS_ALPHABET[(v ushr 7) and 0x1F]
+        chars[5] = SAS_ALPHABET[(v ushr 2) and 0x1F]
+        return "${chars[0]}${chars[1]}${chars[2]}-${chars[3]}${chars[4]}${chars[5]}"
+    }
+
+    /** Convenience overload of [deriveSas] accepting standard padded base64 `pk_kiosk_b64`. */
+    fun deriveSasFromBase64(sessionId: String, pkKioskB64: String): String {
+        return deriveSas(sessionId, decodePublicKeyB64(pkKioskB64))
     }
 
     /**

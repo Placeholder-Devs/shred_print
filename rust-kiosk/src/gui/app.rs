@@ -136,12 +136,15 @@ impl ShredPrintApp {
 
         let kiosk_config = KioskConfig {
             allow_local_mock_ipp: demo_mode,
+            pinned_printer_cert_sha256: gui_config.pinned_printer_cert_sha256.clone(),
             ..KioskConfig::default()
         };
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), kiosk_config);
 
         let prefill_username = read_env_username();
         let initial_uri = gui_config.printer_uri.clone();
+        let mut printer_setup_state = PrinterSetupState::new(initial_uri, false);
+        printer_setup_state.pinned_cert_sha256 = gui_config.pinned_printer_cert_sha256.clone();
         let settings_state = SettingsState::from_config(&gui_config, String::new());
 
         Self {
@@ -159,7 +162,7 @@ impl ShredPrintApp {
             auto_probe_in_flight: false,
 
             sign_in_state: SignInState::new(prefill_username),
-            printer_setup_state: PrinterSetupState::new(initial_uri, false),
+            printer_setup_state,
             code_entry_state: CodeEntryState::default(),
             waiting_state: None,
             printing_state: None,
@@ -217,13 +220,16 @@ impl ShredPrintApp {
 
                 let saved_uri = self.gui_config.printer_uri.trim().to_owned();
                 if !saved_uri.is_empty() {
+                    let saved_pin = self.gui_config.pinned_printer_cert_sha256.clone();
                     self.printer_setup_state = PrinterSetupState::new(saved_uri.clone(), true);
+                    self.printer_setup_state.pinned_cert_sha256 = saved_pin.clone();
                     self.printer_setup_state.probing = true;
                     self.auto_probe_in_flight = true;
                     self.printer_reachable = None;
                     let _ = self.send_worker(WorkerCommand::Probe {
                         uri: saved_uri,
                         allow_local_mock_ipp: self.demo_mode,
+                        pinned_cert_sha256: saved_pin,
                     });
                     self.code_entry_state.needs_focus = true;
                     self.screen = Screen::CodeEntry;
@@ -267,11 +273,17 @@ impl ShredPrintApp {
                 });
                 self.screen = Screen::Error;
             }
-            WorkerMessage::ProbeOk(info) => {
+            WorkerMessage::ProbeOk {
+                info,
+                tls_mode,
+                observed_cert_sha256,
+            } => {
                 self.printer = Some(info.clone());
                 self.printer_reachable = Some(true);
                 self.printer_setup_state.probing = false;
                 self.printer_setup_state.probed = Some(info);
+                self.printer_setup_state.tls_mode = Some(tls_mode);
+                self.printer_setup_state.observed_cert_sha256 = observed_cert_sha256;
                 self.printer_setup_state.error = None;
                 self.auto_probe_in_flight = false;
             }
@@ -279,6 +291,8 @@ impl ShredPrintApp {
                 self.printer_reachable = Some(false);
                 self.printer_setup_state.probing = false;
                 self.printer_setup_state.probed = None;
+                self.printer_setup_state.observed_cert_sha256 = None;
+                self.printer_setup_state.tls_mode = None;
                 self.printer_setup_state.error = Some(errors::map_probe_error(&err));
                 self.auto_probe_in_flight = false;
             }
@@ -302,11 +316,12 @@ impl ShredPrintApp {
                     ws.paired = true;
                 }
             }
-            KioskEvent::PubkeySent { key_pinned } => {
+            KioskEvent::PubkeySent { key_pinned, sas } => {
                 self.current_job_key_created = true;
                 if let Some(ref mut ws) = self.waiting_state {
                     ws.pubkey_sent = true;
                     ws.key_pinned = key_pinned;
+                    ws.sas_code = Some(sas);
                 }
             }
             KioskEvent::WaitingForApproval { timeout } => {
@@ -489,6 +504,7 @@ impl ShredPrintApp {
         let can_back = self.signed_in && self.printer.is_some();
         let existing_probed = self.printer.clone();
         self.printer_setup_state = PrinterSetupState::new(initial_uri, can_back);
+        self.printer_setup_state.pinned_cert_sha256 = self.gui_config.pinned_printer_cert_sha256.clone();
         self.printer_setup_state.probed = existing_probed;
         self.screen = Screen::PrinterSetup;
     }
@@ -523,6 +539,7 @@ impl ShredPrintApp {
             paired: false,
             pubkey_sent: false,
             key_pinned: false,
+            sas_code: None,
             approved: false,
             key_relayed: false,
             picked_up: false,
@@ -538,6 +555,7 @@ impl ShredPrintApp {
             printer,
             allow_local_mock_ipp: self.demo_mode,
             approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
+            pinned_cert_sha256: self.gui_config.pinned_printer_cert_sha256.clone(),
         });
         self.screen = Screen::Waiting;
     }
@@ -1020,20 +1038,50 @@ impl ShredPrintApp {
                     match printer::show(ui, &mut self.printer_setup_state) {
                         PrinterSetupAction::None => {}
                         PrinterSetupAction::Probe { uri } => {
+                            let pin = if uri.trim() == self.gui_config.printer_uri.trim() {
+                                self.printer_setup_state.pinned_cert_sha256.clone()
+                            } else {
+                                None
+                            };
                             self.printer_setup_state.probing = true;
                             self.printer_setup_state.error = None;
                             self.printer_reachable = None;
                             let _ = self.send_worker(WorkerCommand::Probe {
                                 uri,
                                 allow_local_mock_ipp: self.demo_mode,
+                                pinned_cert_sha256: pin,
                             });
                         }
                         PrinterSetupAction::UsePrinter(info) => {
+                            let is_tls = info.uri.to_ascii_lowercase().starts_with("ipps://")
+                                || info.uri.to_ascii_lowercase().starts_with("https://");
+                            let new_pin = if is_tls {
+                                self.printer_setup_state
+                                    .observed_cert_sha256
+                                    .clone()
+                                    .or_else(|| {
+                                        if info.uri == self.gui_config.printer_uri {
+                                            self.gui_config.pinned_printer_cert_sha256.clone()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            } else {
+                                None
+                            };
                             self.gui_config.printer_uri = info.uri.clone();
+                            self.gui_config.pinned_printer_cert_sha256 = new_pin.clone();
+                            self.printer_setup_state.pinned_cert_sha256 = new_pin;
                             let _ = config::save_config(&self.gui_config);
                             self.printer = Some(info);
                             self.printer_reachable = Some(true);
                             self.go_to_code_entry();
+                        }
+                        PrinterSetupAction::ClearPin => {
+                            self.printer_setup_state.pinned_cert_sha256 = None;
+                            self.printer_setup_state.tls_mode = None;
+                            self.gui_config.pinned_printer_cert_sha256 = None;
+                            let _ = config::save_config(&self.gui_config);
                         }
                         PrinterSetupAction::Back => {
                             self.go_to_code_entry();

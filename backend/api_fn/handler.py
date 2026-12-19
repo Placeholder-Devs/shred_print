@@ -24,6 +24,8 @@ _APPROVE_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/approve$")
 _DENY_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/deny$")
 _RECEIPT_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/receipt$")
 _LOCATION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/location$")
+_KIOSK_GEOFENCE_PATH_RE = re.compile(r"^/v1/kiosks/([^/]+)/geofence$")
+_SESSION_GEOFENCE_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/geofence$")
 
 _DDB_RESOURCE = None
 _DDB_CLIENT = None
@@ -650,12 +652,21 @@ def lambda_handler(event: Mapping[str, Any], _context: Any) -> Dict[str, Any]:
             return kiosks.handle_register_shop(body, caller_id, _get_table, _is_safe_segment)
 
     if method == "GET":
+        path_params = event.get("pathParameters") or {}
         if path == "/v1/receipts/public-key":
             return receipts.handle_get_public_key()
         receipt_match = _RECEIPT_PATH_RE.match(path)
         if receipt_match:
-            session_id = (event.get("pathParameters") or {}).get("session_id") or receipt_match.group(1)
+            session_id = path_params.get("session_id") or receipt_match.group(1)
             return receipts.handle_get_receipt(session_id, caller_id, _get_session_meta, _is_safe_segment)
+        kiosk_geofence_match = _KIOSK_GEOFENCE_PATH_RE.match(path)
+        if kiosk_geofence_match:
+            kiosk_id = path_params.get("kiosk_id") or kiosk_geofence_match.group(1)
+            return location.handle_get_kiosk_geofence(kiosk_id, _is_safe_segment)
+        session_geofence_match = _SESSION_GEOFENCE_PATH_RE.match(path)
+        if session_geofence_match:
+            session_id = path_params.get("session_id") or session_geofence_match.group(1)
+            return location.handle_get_session_geofence(session_id, caller_id, _get_session_meta, _is_safe_segment)
 
     if method == "POST":
         if path == "/v1/presign/vault":

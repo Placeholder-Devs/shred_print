@@ -218,4 +218,54 @@ class OwnerWebSocketClientTest {
             client.close()
         }
     }
+
+    @Test
+    fun parsesAllowlistedPrinterTlsModesAndIgnoresUnknownOrOmittedValues() {
+        val modes = listOf(
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":"ipps_pinned"}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":"ipps_unpinned"}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":"ipp_plaintext"}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1"}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":"ssl_v3"}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":null}""",
+            """{"event":"kiosk.pubkey","pk_kiosk_b64":"AAAA","printer_class":"C1","printer_name":"P1","printer_tls_mode":123}"""
+        )
+        val received = mutableListOf<OwnerWebSocketClient.KioskPubkeyEvent>()
+        val allReceivedLatch = CountDownLatch(modes.size)
+
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : ServerSocket() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    modes.forEach { webSocket.send(it) }
+                }
+            })
+        )
+
+        val wsUrl = server.url("/prod").toString().replaceFirst("http://", "ws://")
+        val client = OwnerWebSocketClient(
+            wsBaseUrl = wsUrl,
+            sessionId = "sess-tls",
+            accessToken = "acc-tok",
+            listener = object : OwnerWebSocketClient.Listener {
+                override fun onKioskPubkey(event: OwnerWebSocketClient.KioskPubkeyEvent) {
+                    synchronized(received) { received.add(event) }
+                    allReceivedLatch.countDown()
+                }
+            }
+        )
+
+        try {
+            client.connect()
+            assertTrue(allReceivedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals("ipps_pinned", received[0].printerTlsMode)
+            assertEquals("ipps_unpinned", received[1].printerTlsMode)
+            assertEquals("ipp_plaintext", received[2].printerTlsMode)
+            assertNull(received[3].printerTlsMode)
+            assertNull(received[4].printerTlsMode)
+            assertNull(received[5].printerTlsMode)
+            assertNull(received[6].printerTlsMode)
+        } finally {
+            client.close()
+        }
+    }
 }

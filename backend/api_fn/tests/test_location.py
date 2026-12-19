@@ -207,3 +207,96 @@ def test_cedar_deny_is_counted_as_a_metric(env, monkeypatch, capsys):
     assert line["CedarDenied"] == 1 and line["Reason"] == "policy_deny"
     assert "sess-c" not in json.dumps(line) and "kiosk-01" not in json.dumps(line)
     assert table.get_item(Key={"pk": "SESSION#sess-c", "sk": "META"})["Item"]["print_count"] == 0
+
+
+def _get_kiosk_geofence(kiosk_id="kiosk-01", user="user-123"):
+    path = f"/v1/kiosks/{kiosk_id}/geofence"
+    res = api_handler.lambda_handler(
+        {
+            "rawPath": path,
+            "headers": {"X-ZeroTrace-Dev-Auth": user},
+            "pathParameters": {"kiosk_id": kiosk_id},
+            "requestContext": {"http": {"method": "GET", "path": path}},
+        },
+        None,
+    )
+    return res["statusCode"], json.loads(res["body"])
+
+
+def _get_session_geofence(session_id="sess-1", user="user-123"):
+    path = f"/v1/sessions/{session_id}/geofence"
+    res = api_handler.lambda_handler(
+        {
+            "rawPath": path,
+            "headers": {"X-ZeroTrace-Dev-Auth": user},
+            "pathParameters": {"session_id": session_id},
+            "requestContext": {"http": {"method": "GET", "path": path}},
+        },
+        None,
+    )
+    return res["statusCode"], json.loads(res["body"])
+
+
+def test_get_kiosk_geofence_found_and_no_logging(env, caplog, capsys):
+    with caplog.at_level(logging.DEBUG):
+        status, body = _get_kiosk_geofence("kiosk-01")
+    assert status == 200
+    assert body == {
+        "status": "FOUND",
+        "kiosk_id": "kiosk-01",
+        "lat": KIOSK_LAT,
+        "lng": KIOSK_LNG,
+        "radius_m": 200.0,
+        "location_source": "SELF_REPORTED",
+    }
+    assert env.calls == [("TestStack-kiosks", "kiosk-01")]
+    printed = capsys.readouterr()
+    for text in (caplog.text, printed.out, printed.err):
+        assert str(KIOSK_LAT) not in text and str(KIOSK_LNG) not in text
+
+
+def test_get_kiosk_geofence_errors_and_missing(env, monkeypatch):
+    assert _get_kiosk_geofence("..") == (400, {"error": "invalid_kiosk_id", "message": "Invalid kiosk_id"})
+    assert _get_kiosk_geofence("kiosk-unknown") == (200, {"status": "UNVERIFIED"})
+
+    env.error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "GetGeofence")
+    assert _get_kiosk_geofence("kiosk-01") == (200, {"status": "UNVERIFIED"})
+
+    env.error = EndpointConnectionError(endpoint_url="https://geo.example")
+    assert _get_kiosk_geofence("kiosk-01") == (200, {"status": "UNVERIFIED"})
+
+    env.error = None
+    monkeypatch.delenv("GEOFENCE_COLLECTION")
+    assert _get_kiosk_geofence("kiosk-01") == (200, {"status": "UNVERIFIED"})
+
+
+def test_get_session_geofence_found_for_owner(env):
+    _session()
+    status, body = _get_session_geofence("sess-1", user="user-123")
+    assert status == 200
+    assert body == {
+        "status": "FOUND",
+        "kiosk_id": "kiosk-01",
+        "lat": KIOSK_LAT,
+        "lng": KIOSK_LNG,
+        "radius_m": 200.0,
+        "location_source": "SELF_REPORTED",
+    }
+    assert env.calls == [("TestStack-kiosks", "kiosk-01")]
+
+
+def test_get_session_geofence_unverified_and_access_checks(env):
+    _session(paired_kiosk_id=None)
+    assert _get_session_geofence("sess-1") == (200, {"status": "UNVERIFIED"})
+
+    _session(session_id="sess-unreg", paired_kiosk_id="kiosk-unknown")
+    assert _get_session_geofence("sess-unreg") == (200, {"status": "UNVERIFIED"})
+
+    assert _get_session_geofence("sess-1", user="someone-else")[0] == 403
+    assert _get_session_geofence("nope")[0] == 404
+    assert _get_session_geofence("..")[0] == 400
+
+    _session("sess-old", ttl=-5)
+    assert _get_session_geofence("sess-old")[0] == 410
+    _session("sess-denied", status="DENIED")
+    assert _get_session_geofence("sess-denied")[0] == 410

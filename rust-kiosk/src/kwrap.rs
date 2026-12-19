@@ -20,13 +20,42 @@ use aes_gcm::{AeadInPlace, Aes256Gcm, Key, KeyInit, Nonce, Tag};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 use crate::locked_mem::LockedBuffer;
 use crate::wipe::verify_wiped;
+
+/// Domain separator for the visual Short Authentication String (SAS).
+pub const SAS_DOMAIN: &[u8] = b"shredprint/sas/v1|";
+const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Derives a deterministic 6-character visual Short Authentication String (`XXX-XXX`)
+/// from `session_id` and the kiosk's 32-byte X25519 public key (`PLAN.md` §3.1).
+///
+/// Computes `SHA-256("shredprint/sas/v1|" || session_id || "|" || pk_kiosk)` and encodes
+/// the first 30 bits (MSB-first) as 6 Crockford Base32 characters separated by `-`.
+pub fn derive_sas(session_id: &str, pk_kiosk: &[u8; X25519_KEY_LEN]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(SAS_DOMAIN);
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(pk_kiosk);
+    let digest = hasher.finalize();
+
+    let v = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let mut out = String::with_capacity(7);
+    for i in 0..6 {
+        if i == 3 {
+            out.push('-');
+        }
+        let idx = ((v >> (27 - 5 * i)) & 0x1F) as usize;
+        out.push(CROCKFORD_BASE32[idx] as char);
+    }
+    out
+}
 
 /// Wire-format version byte for KWRAP-v1 blobs.
 pub const KWRAP_VERSION: u8 = 0x01;
@@ -128,6 +157,11 @@ impl KioskKeypair {
     /// `pk_kiosk` encoded as standard padded base64 (`pk_kiosk_b64` on the wire).
     pub fn public_key_b64(&self) -> String {
         B64.encode(self.public)
+    }
+
+    /// Derives the visual Short Authentication String (`XXX-XXX`) for this keypair and session.
+    pub fn sas(&self, session_id: &str) -> String {
+        derive_sas(session_id, &self.public)
     }
 
     /// Honest `key_pinned` telemetry: `true` only if the secret's pages are OS-locked.

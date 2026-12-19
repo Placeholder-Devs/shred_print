@@ -1,0 +1,11 @@
+{
+  "scheme": "SAS-v1",
+  "domain_separator": "shredprint/sas/v1|",
+  "alphabet": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+  "bit_extraction": "SHA-256(domain_separator || utf8(session_id) || '|' || pk_kiosk_raw32); top32 = u32_be(digest[0..4]); indices = [(top32 >> s) & 0x1F for s in (27, 22, 17, 12, 7, 2)]",
+  "session_id": "sess-kwrap-test-0001",
+  "pk_kiosk_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "pk_kiosk_b64": "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=",
+  "sha256_hex": "e873a43fe58f443a0d373d67dd607b56163a9f2e80d94cf297928a70b1c6a3d5",
+  "sas": "X1S-T8F"
+}

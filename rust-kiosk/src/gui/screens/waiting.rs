@@ -25,6 +25,7 @@ pub struct WaitingState {
     pub paired: bool,
     pub pubkey_sent: bool,
     pub key_pinned: bool,
+    pub sas_code: Option<String>,
     pub approved: bool,
     pub key_relayed: bool,
     pub picked_up: bool,
@@ -129,6 +130,23 @@ pub fn show(ui: &mut egui::Ui, state: &WaitingState) -> WaitingAction {
                 )
                 .wrap(),
             );
+
+            if let Some(ref sas) = state.sas_code {
+                ui.add_space(18.0);
+                egui::Frame::new()
+                    .fill(theme::PAPER)
+                    .stroke(egui::Stroke::new(1.5, theme::INK))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Verify code on phone: {sas}"))
+                                .font(FontId::monospace(22.0))
+                                .strong()
+                                .color(theme::INK),
+                        );
+                    });
+            }
 
             ui.add_space(36.0);
 
