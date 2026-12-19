@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Same palette as the kiosk (rust-kiosk/src/gui/theme.rs). -->
+    <color name="paper">#F5F4F0</color>
+    <color name="card">#FFFFFF</color>
+    <color name="line">#D9D6CC</color>
+    <color name="ink">#141619</color>
+    <color name="ink2">#55585F</color>
+    <color name="mag">#C8106E</color>
+    <color name="mag_bg">#FAE6F0</color>
+    <color name="ok">#17663A</color>
+    <color name="ok_bg">#E8F3EC</color>
+    <color name="warn">#9A5B00</color>
+    <color name="warn_bg">#FDF3E3</color>
+    <color name="bad">#B42318</color>
+    <color name="bad_bg">#FDECEA</color>
+    <color name="white">#FFFFFF</color>
+</resources>
