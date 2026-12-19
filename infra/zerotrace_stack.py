@@ -9,6 +9,7 @@ from aws_cdk import (
     aws_apigatewayv2 as apigwv2,
     aws_apigatewayv2_authorizers as apigwv2_authorizers,
     aws_apigatewayv2_integrations as apigwv2_integrations,
+    aws_cloudtrail as cloudtrail,
     aws_cloudwatch as cloudwatch,
     aws_cloudwatch_actions as cw_actions,
     aws_dynamodb as dynamodb,
@@ -44,7 +45,10 @@ _LAMBDA_ASSET_EXCLUDES = [
 # web-portal/ files that are not part of the hosted site. config.js is left out
 # because the deploy step writes a hosted one from live stack values.
 _PORTAL_ASSET_EXCLUDES = ["config.js", "tests", "README.md", ".gitkeep", "**/.DS_Store"]
-# Security headers Amplify adds to every response (each page also has its own CSP).
+# Security headers Amplify adds to every response (each page also has its own CSP and
+# referrer meta tag). strict-origin sends only the site's origin, never a path: the map
+# tile requests (made from a web worker, which follows this header) need it so the
+# Amazon Location key's referrer restriction can match.
 _PORTAL_CUSTOM_HEADERS = """customHeaders:
   - pattern: '**'
     headers:
@@ -55,7 +59,7 @@ _PORTAL_CUSTOM_HEADERS = """customHeaders:
       - key: X-Frame-Options
         value: DENY
       - key: Referrer-Policy
-        value: no-referrer
+        value: strict-origin
 """
 _PORTAL_BRANCH = "main"
 
@@ -148,6 +152,8 @@ class ZeroTraceStack(cdk.Stack):
                 ),
             ],
         )
+
+        self._add_audit_trail(bucket)
 
         # DynamoDB single-table schema (pk, sk, GSI1PK, GSI1SK, ttl).
         table = dynamodb.Table(
@@ -271,8 +277,12 @@ class ZeroTraceStack(cdk.Stack):
         # Ready for Day-2 Cedar wiring in the pickup path.
         auth.grant_is_authorized(api_fn)
         receipt_key.grant(api_fn, "kms:GetPublicKey")
+        # GetGeofence: location check. PutGeofence: a shop registers its own kiosk
+        # (POST /v1/kiosks/me, geofence ID = the caller's token sub).
         api_fn.add_to_role_policy(
-            iam.PolicyStatement(actions=["geo:GetGeofence"], resources=[geofences.attr_arn])
+            iam.PolicyStatement(
+                actions=["geo:GetGeofence", "geo:PutGeofence"], resources=[geofences.attr_arn]
+            )
         )
 
         shredder = self._add_shredder(table, bucket, lambda_code, receipt_key, metrics_namespace)
@@ -297,6 +307,25 @@ class ZeroTraceStack(cdk.Stack):
         )
         portal_branch.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
         portal_url = f"https://{_PORTAL_BRANCH}.{portal_app.attr_default_domain}"
+
+        # Amazon Location API key for the portal's shop map: map tiles only (style and
+        # fonts need no key), and only from the hosted portal or local dev. The key
+        # value never enters the template: the portal deploy step reads it.
+        map_key = location.CfnAPIKey(
+            self,
+            "PortalMapKey",
+            key_name=f"{self.stack_name}-portal-map",
+            description="Shred Print portal shop map (tiles only)",
+            no_expiry=True,
+            force_delete=True,
+            force_update=True,
+            restrictions=location.CfnAPIKey.ApiKeyRestrictionsProperty(
+                allow_actions=["geo-maps:GetTile"],
+                allow_resources=[f"arn:aws:geo-maps:{self.region}::provider/default"],
+                allow_referers=[f"{portal_url}/*", "http://localhost:8080/*"],
+            ),
+        )
+        map_key.apply_removal_policy(cdk.RemovalPolicy.DESTROY)
 
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
@@ -353,6 +382,8 @@ class ZeroTraceStack(cdk.Stack):
             (apigwv2.HttpMethod.GET, "/v1/sessions/{session_id}/receipt"),
             (apigwv2.HttpMethod.GET, "/v1/receipts/public-key"),
             (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/location"),
+            (apigwv2.HttpMethod.GET, "/v1/kiosks/me"),
+            (apigwv2.HttpMethod.POST, "/v1/kiosks/me"),
         ]
         if enable_cloud_vault != "true":
             http_routes.remove((apigwv2.HttpMethod.POST, "/v1/presign/vault"))
@@ -424,6 +455,7 @@ class ZeroTraceStack(cdk.Stack):
         self._add_portal_deployment(
             portal_app=portal_app,
             portal_branch=portal_branch,
+            map_key=map_key,
             lambda_code=lambda_code,
             config={
                 "API_URL": http_api.api_endpoint,
@@ -431,6 +463,7 @@ class ZeroTraceStack(cdk.Stack):
                 "CLIENT_ID": auth.user_pool_client.user_pool_client_id,
                 "REGION": self.region,
                 "KIOSK_DOWNLOAD_URL": kiosk_download_url,
+                "MAP_STYLE_URL": f"https://maps.geo.{self.region}.amazonaws.com/v2/styles/Standard/descriptor",
             },
         )
         cdk.CfnOutput(self, "WebPortalUrl", value=portal_url)
@@ -448,11 +481,47 @@ class ZeroTraceStack(cdk.Stack):
             alarm_email=alarm_email,
         )
 
+    def _add_audit_trail(self, bucket: s3.Bucket) -> None:
+        """CloudTrail S3 data events for ephemeral/: an independent AWS log of every
+        upload, download and delete of the encrypted envelopes, for later audit.
+
+        Not for the live demo (CloudTrail delivers 5-15 minutes late): live proof is
+        S3 NoSuchKey, the Step Functions graph, the KMS receipt and CloudWatch.
+        Data events only, no management events; log file integrity validation on.
+        """
+        trail_bucket = s3.Bucket(
+            self,
+            "AuditTrailBucket",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+            auto_delete_objects=True,
+            lifecycle_rules=[s3.LifecycleRule(id="ExpireAuditLogs", expiration=cdk.Duration.days(30))],
+        )
+        trail = cloudtrail.Trail(
+            self,
+            "EphemeralDataEventsTrail",
+            bucket=trail_bucket,
+            is_multi_region_trail=False,
+            include_global_service_events=False,
+            management_events=cloudtrail.ReadWriteType.NONE,
+            enable_file_validation=True,
+            send_to_cloud_watch_logs=False,
+        )
+        trail.add_s3_event_selector(
+            [cloudtrail.S3EventSelector(bucket=bucket, object_prefix="ephemeral/")],
+            read_write_type=cloudtrail.ReadWriteType.ALL,
+            include_management_events=False,
+        )
+        cdk.CfnOutput(self, "AuditTrailBucketName", value=trail_bucket.bucket_name)
+
     def _add_portal_deployment(
         self,
         *,
         portal_app: amplify.CfnApp,
         portal_branch: amplify.CfnBranch,
+        map_key: location.CfnAPIKey,
         lambda_code: _lambda.Code,
         config: dict,
     ) -> None:
@@ -494,6 +563,11 @@ class ZeroTraceStack(cdk.Stack):
             )
         )
 
+        # Reads the map key's value at deploy time, for the hosted config.js only.
+        deploy_fn.add_to_role_policy(
+            iam.PolicyStatement(actions=["geo:DescribeKey"], resources=[map_key.attr_arn])
+        )
+
         provider_log_group = logs.LogGroup(
             self,
             "PortalDeployProviderLogGroup",
@@ -516,10 +590,12 @@ class ZeroTraceStack(cdk.Stack):
                 "BranchName": portal_branch.branch_name,
                 "AssetBucket": site.s3_bucket_name,
                 "AssetKey": site.s3_object_key,
+                "MapKeyName": map_key.key_name,
                 **config,
             },
         )
         deployment.node.add_dependency(portal_branch)
+        deployment.node.add_dependency(map_key)
 
     def _add_shredder(
         self,

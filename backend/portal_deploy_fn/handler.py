@@ -24,7 +24,15 @@ from botocore.config import Config
 CONFIG_FILE = "config.js"
 # Keys in the hosted config.js, in this order. USE_FAKE_DATA is always false
 # on the hosted site: it shows real receipts from the live API.
-CONFIG_KEYS = ("API_URL", "USER_POOL_ID", "CLIENT_ID", "REGION", "KIOSK_DOWNLOAD_URL")
+CONFIG_KEYS = (
+    "API_URL",
+    "USER_POOL_ID",
+    "CLIENT_ID",
+    "REGION",
+    "KIOSK_DOWNLOAD_URL",
+    "MAP_STYLE_URL",
+    "MAP_API_KEY",
+)
 
 POLL_SEC = 5
 MAX_WAIT_SEC = int(os.environ.get("PORTAL_DEPLOY_MAX_WAIT_SEC", "240"))
@@ -42,6 +50,21 @@ def _s3():
     return boto3.client("s3", config=_CLIENT_CONFIG)
 
 
+def _location():
+    return boto3.client("location", config=_CLIENT_CONFIG)
+
+
+def _map_api_key(props: dict) -> str:
+    """The portal map's Amazon Location API key (public, tiles only, referrer-locked).
+
+    Read here at deploy time so the value never appears in the CloudFormation template.
+    """
+    name = props.get("MapKeyName")
+    if not name:
+        return ""
+    return _location().describe_key(KeyName=name)["Key"]
+
+
 def _upload(url: str, data: bytes) -> None:
     """PUT the site zip to the presigned URL Amplify gave us."""
     if not url.startswith("https://"):
@@ -57,9 +80,10 @@ def _upload(url: str, data: bytes) -> None:
 def build_config_js(props: dict) -> str:
     values = {k: str(props.get(k) or "") for k in CONFIG_KEYS}
     values["USE_FAKE_DATA"] = False
-    url = values["KIOSK_DOWNLOAD_URL"]
-    if url and not url.startswith("https://"):
-        raise ValueError("KIOSK_DOWNLOAD_URL must be an https:// link or empty")
+    for key in ("KIOSK_DOWNLOAD_URL", "MAP_STYLE_URL"):
+        url = values[key]
+        if url and not url.startswith("https://"):
+            raise ValueError(f"{key} must be an https:// link or empty")
     body = json.dumps(values, indent=2, ensure_ascii=True)
     return (
         "// Shred Print web portal settings for the HOSTED site.\n"
@@ -110,7 +134,8 @@ def on_event(event, _context):
         return {"PhysicalResourceId": event.get("PhysicalResourceId", physical_id)}
 
     asset = _s3().get_object(Bucket=props["AssetBucket"], Key=props["AssetKey"])["Body"].read()
-    site_zip = build_site_zip(asset, build_config_js(props))
+    config_props = {**props, "MAP_API_KEY": _map_api_key(props)}
+    site_zip = build_site_zip(asset, build_config_js(config_props))
 
     amplify = _amplify()
     created = amplify.create_deployment(appId=app_id, branchName=branch)

@@ -248,7 +248,13 @@ def test_location_geofences_and_least_privilege() -> None:
     fns = {f["Properties"]["Handler"]: f["Properties"] for f in _of_type(template, "AWS::Lambda::Function") if "Handler" in f["Properties"]}
     for handler, props in fns.items():
         actions = geo_by_role.get(props["Role"]["Fn::GetAtt"][0], set())
-        assert actions == ({"geo:GetGeofence"} if handler.startswith("api_fn") else set()), handler
+        if handler.startswith("api_fn"):
+            expected = {"geo:GetGeofence", "geo:PutGeofence"}
+        elif handler.startswith("portal_deploy_fn"):
+            expected = {"geo:DescribeKey"}
+        else:
+            expected = set()
+        assert actions == expected, handler
     assert "GEOFENCE_COLLECTION" in fns["api_fn.handler.lambda_handler"]["Environment"]["Variables"]
 
 
@@ -348,3 +354,45 @@ def test_amplify_hosted_portal_and_deploy_least_privilege() -> None:
     assert props["KIOSK_DOWNLOAD_URL"] == "https://example.com/kiosk.exe"
     with pytest.raises(ValueError):
         _synth({"kioskDownloadUrl": "http://example.com/kiosk.exe"})
+
+
+def test_shop_registration_routes_and_portal_map_key() -> None:
+    template = _synth()
+    routes = _route_keys(template)
+    assert {"GET /v1/kiosks/me", "POST /v1/kiosks/me"} <= routes
+
+    keys = _of_type(template, "AWS::Location::APIKey")
+    assert len(keys) == 1
+    props = keys[0]["Properties"]
+    assert keys[0]["DeletionPolicy"] == "Delete"
+    assert props["Restrictions"]["AllowActions"] == ["geo-maps:GetTile"], "tiles only"
+    assert props["Restrictions"]["AllowResources"] == ["arn:aws:geo-maps:ap-south-1::provider/default"]
+    referers = json.dumps(props["Restrictions"]["AllowReferers"])
+    assert "localhost:8080" in referers and "DefaultDomain" in referers
+
+    deploy = _of_type(template, "Custom::ShredPrintPortalDeployment")[0]["Properties"]
+    assert "MapKeyName" in deploy and "MAP_API_KEY" not in deploy, "key value never in the template"
+    assert deploy["MAP_STYLE_URL"].startswith("https://maps.geo.ap-south-1.amazonaws.com/v2/styles/")
+
+    app = _of_type(template, "AWS::Amplify::App")[0]["Properties"]
+    assert "value: strict-origin" in app["CustomHeaders"]
+
+
+def test_cloudtrail_s3_data_events_for_ephemeral_only() -> None:
+    template = _synth()
+    trails = _of_type(template, "AWS::CloudTrail::Trail")
+    assert len(trails) == 1
+    props = trails[0]["Properties"]
+    assert props["IsLogging"] is True
+    assert props["EnableLogFileValidation"] is True
+    assert props["IsMultiRegionTrail"] is False
+    assert "CloudWatchLogsLogGroupArn" not in props
+    (selector,) = props["EventSelectors"]
+    assert selector["IncludeManagementEvents"] is False
+    assert selector["ReadWriteType"] == "All"
+    (resource,) = selector["DataResources"]
+    assert resource["Type"] == "AWS::S3::Object"
+    assert json.dumps(resource["Values"]).endswith('/ephemeral/"]]}]')
+
+    buckets = [b for b in _of_type(template, "AWS::S3::Bucket")]
+    assert all(b["DeletionPolicy"] == "Delete" for b in buckets)

@@ -11,6 +11,8 @@ Zero-knowledge ephemeral cloud print system: documents are encrypted client-side
 - `policies/` — Cedar schema (`schema.cedarschema.json`), `pickup_policy.cedar`, and local `cedarpy` evaluation tests.
 - `rust-kiosk/` — Pure `zerotrace-core` library (page-aligned `mlock` / Windows `VirtualLock` buffers, ephemeral X25519 kiosk key + KWRAP-v1 unwrap, `aes-gcm`, `zeroize` volatile `0x00` wipe, printer allowlist) and `zerotrace-cli` (`decrypt-verify`, `gate`).
 - `android-vault/` — Kotlin Android app + pure-JVM `CryptoEnvelope` (`AES/GCM/NoPadding`), `KeyWrap` (KWRAP-v1, BouncyCastle X25519) and `VaultApiClient` (`MockWebServer` tested).
+- `web-portal/` — Static site on Amplify Hosting: deletion audit (`audit.html`), shop registration with an Amazon Location map (`shop.html`), kiosk download (`kiosk.html`). No build step; Node tests in `web-portal/tests/`.
+- `.github/workflows/ci.yml` — CI: Python, portal, Rust (Windows, `--features gui`) and Android tests on every PR. No AWS access; deploys stay manual.
 - `docs/` — Deterministic cross-language reference vectors: `test_vector.json` (document envelope), `kwrap_test_vector.json` (KWRAP-v1 key wrap) and `receipt_test_vector.json` (signed receipt, test key).
 - `scripts/` — Out-of-band AWS Secrets Manager seeding script (`seed_secrets.sh`) and the KWRAP-v1 vector generator (`gen_kwrap_vector.py`, Python `cryptography`).
 
@@ -150,6 +152,13 @@ The receipt-signing public key, for verifying `signature_b64`. Any signed-in cal
 - **Errors:** `400 invalid_location` / `invalid_session_id`; `403 forbidden` (not the owner); `404 not_found`; `410 session_gone` (expired, denied or consumed). Clients show any error as **Location Unverified**.
 - The coordinates are compared once and then dropped: never logged, stored or returned.
 
+#### `GET /v1/kiosks/me` and `POST /v1/kiosks/me` (shop self-registration)
+A shopkeeper registers **their own** kiosk on the web portal (`shop.html`). The kiosk ID is **always the caller's token `sub`**: the kiosk app signs in with the same account, so its pickups are matched to this shop (§4c).
+- **`POST` request:** `{ "shop_name": "Test Print Shop", "address": "12 MG Road, Bengaluru", "lat": 12.9756, "lng": 77.6050 }`. `shop_name` 1–80 and `address` 1–200 characters (whitespace collapsed, no control characters); `lat` −90..90, `lng` −180..180 (numbers). A body `kiosk_id` other than the caller's `sub` → `403 wrong_identity`. Calling it again updates the shop and moves its geofence.
+- **Response (`200 OK`, both methods):** `{ "registered": true, "kiosk_id": "<sub>", "shop_name", "address", "lat", "lng", "radius_m": 200, "location_source": "SELF_REPORTED", "registered_at", "updated_at" }`. `GET` before registering: `{ "registered": false, "kiosk_id": "<sub>", "radius_m": 200 }`.
+- **Errors:** `400 invalid_shop_name` / `invalid_address` / `invalid_location`; `401` not signed in; `503 location_unavailable` (nothing was saved, retry).
+- The location is **self-reported by the shop** (no admin approval yet): clients label it that way. Only shop details are stored, no owner phone or ID; nothing is logged but the fact that a shop registered.
+
 #### `GET /health`
 Returns `200 OK` `{ "status": "ok", "service": "zerotrace-api" }`.
 
@@ -199,8 +208,9 @@ One Standard Step Functions execution per session (execution name = `session_id`
 
 ### 4c. Location check (Amazon Location Service)
 
-- Each kiosk is registered once as a **circular geofence** in the stack's geofence collection (`GeofenceCollectionName` output): ID = the kiosk's Cognito `sub`, centre = the print shop, radius 200 m. Register with `scripts/register_kiosk_location.py` (an AWS change: stack owner only).
-- `POST /v1/sessions/{id}/location` reads the geofence of the kiosk **paired** to the session (`paired_kiosk_id`) and compares the phone's position with it (great-circle distance). `ApiFn` may only `geo:GetGeofence`.
+- Each kiosk is registered as a **circular geofence** in the stack's geofence collection (`GeofenceCollectionName` output): ID = the kiosk's Cognito `sub`, centre = the print shop, radius 200 m. Normally the shop registers itself on the portal (`POST /v1/kiosks/me`, §3); `scripts/register_kiosk_location.py` remains as an owner-only fallback.
+- **Portal map:** Amazon Location Maps (MapLibre GL JS 6, copied into `web-portal/vendor/`, no CDN). Its API key (`PortalMapKey`) allows only `geo-maps:GetTile` and only from the hosted portal and `http://localhost:8080`; the key value is read at deploy time into the hosted `config.js` and never appears in the CloudFormation template.
+- `POST /v1/sessions/{id}/location` reads the geofence of the kiosk **paired** to the session (`paired_kiosk_id`) and compares the phone's position with it (great-circle distance). `ApiFn` may only `geo:GetGeofence` and `geo:PutGeofence`, on this collection only.
 - No kiosk paired yet → `UNVERIFIED`, so the phone should check after `session.paired` / `kiosk.pubkey`.
 
 ### 4d. Monitoring
@@ -209,6 +219,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 - **Hourly sweep (EventBridge → `ShredderFn` `{"action": "sweep"}`, no retries, DLQ):** deletes `ephemeral/<id>/` objects whose session item is gone or that expired more than 15 min ago. It never writes `cloud_proven` or a receipt, and never touches `vault/`.
 - **Alarms → SNS `AlertsTopic`:** any DLQ message, any Lambda error, any failed workflow. **Dashboard** (`DashboardUrl` output): sessions shredded by reason, wipe-to-shred seconds, Cedar denies, workflows, Lambda errors, DLQ depth, orphans swept. Custom metrics are CloudWatch EMF log lines with counts only (no IDs).
 - **X-Ray** tracing on every Lambda and the shred workflow.
+- **CloudTrail S3 data events** (`EphemeralDataEventsTrail`): every upload, download and delete under `ephemeral/` is logged by AWS itself to `AuditTrailBucketName` (30-day expiry, log file validation on, no management events). For later audit only: CloudTrail delivers 5–15 minutes late, so the live demo proves deletion with S3 `NoSuchKey`, the Step Functions graph, the KMS receipt and CloudWatch.
 
 ---
 
@@ -224,6 +235,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 | **Code Lookup** | `CODE#<code>` | `SESSION` | — | — | `session_id`, `expires_at`, `ttl` |
 | **WS Connection** | `CONN#<connection_id>` | `META` | — | — | `connection_id`, `session_id`, `role`, `user_id`, `ttl` |
 | **Session↔Conn** | `SESSION#<session_id>` | `CONN#<connection_id>` | — | — | `connection_id`, `role`, `ttl` |
+| **Shop (kiosk profile)** | `KIOSK#<kiosk sub>` | `PROFILE` | — | — | `kiosk_id`, `shop_name`, `address`, `lat`, `lng`, `radius_m`, `location_source` (`SELF_REPORTED`), `registered_at`, `updated_at` (no `ttl`) |
 
 ---
 
@@ -312,8 +324,10 @@ infra/.venv/bin/pytest -v backend/api_fn/tests backend/ws_router_fn/tests infra/
 # CDK synth (ap-south-1)
 cd infra && PATH="$PWD/.venv/bin:$PATH" cdk synth --quiet
 
-# Secret scan
-gitleaks detect --source . --verbose
+# Secret scan (gitleaks 8.30: history, then working tree). Known false positives: the
+# public test vectors in docs/ and fake key-relay blobs in backend/ws_router_fn/tests/.
+gitleaks git --redact .
+gitleaks dir --redact web-portal backend infra scripts
 ```
 
 ### Live Day-1 zero-knowledge gate (Rust kiosk ↔ Android crypto, no AWS needed)

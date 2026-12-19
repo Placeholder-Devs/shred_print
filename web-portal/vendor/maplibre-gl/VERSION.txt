@@ -1,0 +1,3 @@
+MapLibre GL JS 6.23.0 (BSD-3-Clause), copied unmodified from the npm package
+(dist/maplibre-gl.mjs -> maplibre-gl.js, dist/maplibre-gl-worker.mjs -> maplibre-gl-worker.js,
+renamed to .js so every host serves them as JavaScript). No CDN: the CSP only allows scripts from this site.

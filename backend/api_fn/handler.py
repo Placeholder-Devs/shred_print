@@ -13,7 +13,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from api_fn import authz, location, receipts
+from api_fn import authz, kiosks, location, receipts
 from api_fn.auth import extract_caller_id
 import shredprint_metrics
 
@@ -642,6 +642,12 @@ def lambda_handler(event: Mapping[str, Any], _context: Any) -> Dict[str, Any]:
     body, parse_err = _parse_json_body(event)
     if parse_err is not None or body is None:
         return parse_err  # type: ignore[return-value]
+
+    if path == "/v1/kiosks/me":
+        if method == "GET":
+            return kiosks.handle_get_shop(caller_id, _get_table, _is_safe_segment)
+        if method == "POST":
+            return kiosks.handle_register_shop(body, caller_id, _get_table, _is_safe_segment)
 
     if method == "GET":
         if path == "/v1/receipts/public-key":

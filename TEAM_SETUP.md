@@ -61,6 +61,11 @@ real Cognito accounts.
 
 - **Web portal on Amplify:** `WebPortalUrl` in `outputs.json`. Real sign-in and real receipts (the hosted `config.js` is
   generated at deploy time with `USE_FAKE_DATA: false`). Its URL is already allowed by CORS.
+- **Shop self-registration:** shops sign up and register on the portal (`shop.html`: sign up → email code → map pin or
+  coordinates → saved). The kiosk then signs in with that same account and pickups there get `VERIFIED` / `TOO_FAR`.
+  Routes `GET` / `POST /v1/kiosks/me` (README §3). Location is self-reported (no admin approval yet).
+- **CloudTrail S3 data events** for `ephemeral/` (audit log, 5–15 min delay; not for the live demo).
+- **CI** (`.github/workflows/ci.yml`): every PR runs Python, portal, Rust (Windows + GUI) and Android tests.
 
 ---
 
