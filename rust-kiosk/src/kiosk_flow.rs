@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
-use crate::cognito::{load_credentials, sign_in_password, CognitoError};
+use crate::cognito::{load_credentials, sign_in_password, CognitoError, CognitoTokens};
 use crate::ipp::{
     detect_document_format, print_locked_buffer, probe_printer, resolve_ipp_http_url, IppError,
     PrintJobResult,
@@ -24,11 +25,55 @@ use crate::types::{KioskConfig, PreWipeView, PrinterClass, PrinterInfo, WipeTele
 use crate::wipe_panel::{render_pre_wipe_panel, render_wipe_panel};
 use crate::ws_client::{KioskWsClient, WsError};
 
+/// Stage in the kiosk session pipeline where an event or failure occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KioskStage {
+    Validation,
+    Auth,
+    PrinterProbe,
+    Keygen,
+    Connect,
+    Pair,
+    Pubkey,
+    WaitingForApproval,
+    Pickup,
+    Download,
+    Decrypt,
+    Print,
+    Wipe,
+    Attestation,
+}
+
+impl KioskStage {
+    /// Short lowercase identifier for technical error lines.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Auth => "auth",
+            Self::PrinterProbe => "printer_probe",
+            Self::Keygen => "keygen",
+            Self::Connect => "connect",
+            Self::Pair => "pair",
+            Self::Pubkey => "pubkey",
+            Self::WaitingForApproval => "approval_wait",
+            Self::Pickup => "pickup",
+            Self::Download => "download",
+            Self::Decrypt => "decrypt",
+            Self::Print => "print",
+            Self::Wipe => "wipe",
+            Self::Attestation => "attestation",
+        }
+    }
+}
+
 /// Errors produced by the end-to-end kiosk runtime.
 #[derive(Debug, Error)]
 pub enum KioskFlowError {
     #[error("release code must not be empty")]
     EmptyCode,
+
+    #[error("session cancelled by operator")]
+    Cancelled,
 
     #[error("pickup response session_id '{actual}' does not match paired session '{expected}'")]
     SessionMismatch { expected: String, actual: String },
@@ -50,6 +95,57 @@ pub enum KioskFlowError {
 
     #[error(transparent)]
     Kwrap(#[from] KwrapError),
+}
+
+/// Typed progress and completion events emitted by [`run_kiosk_session_with_events`].
+///
+/// SECURITY INVARIANT: No variant may contain plaintext document bytes, `K_doc`,
+/// `wrapped_key_b64`, or X25519 private keys.
+#[derive(Debug)]
+pub enum KioskEvent {
+    Paired {
+        session_id: String,
+    },
+    PubkeySent {
+        key_pinned: bool,
+    },
+    WaitingForApproval {
+        timeout: Duration,
+    },
+    Approved,
+    KeyRelayed,
+    PickedUp,
+    Downloaded {
+        bytes: usize,
+    },
+    PageEstimate(Option<usize>),
+    Decrypted(PreWipeView),
+    Printed(PrintJobResult),
+    Wiped(WipeTelemetry),
+    AttestationSent(bool),
+    Failed {
+        stage: KioskStage,
+        error: KioskFlowError,
+        print_used_up: bool,
+    },
+}
+
+/// Structured failure returned alongside [`KioskStage`] and whether the single-use print was consumed.
+#[derive(Debug)]
+pub struct KioskJobFailure {
+    pub stage: KioskStage,
+    pub error: KioskFlowError,
+    pub print_used_up: bool,
+}
+
+impl KioskJobFailure {
+    pub fn into_failed_event(self) -> KioskEvent {
+        KioskEvent::Failed {
+            stage: self.stage,
+            error: self.error,
+            print_used_up: self.print_used_up,
+        }
+    }
 }
 
 /// Per-run options for [`run_kiosk_session`].
@@ -113,6 +209,383 @@ async fn probe_or_fallback_printer(
     }
 }
 
+/// Runs a full end-to-end single-use print session using pre-authenticated `tokens`,
+/// emitting typed [`KioskEvent`]s and supporting cooperative cancellation via `cancel`.
+///
+/// Always enforces the printer allowlist and guarantees that `KioskKeypair`, `K_doc`,
+/// ciphertext, and plaintext are wiped on every exit path (including cancel and errors).
+///
+/// Progress events (`Paired` through `AttestationSent`, including `Wiped` on post-decrypt
+/// failure) are emitted directly to `on_event`. On error, returns [`KioskJobFailure`] so
+/// callers can emit `failure.into_failed_event()` or inspect the stage/error directly.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_kiosk_session_with_events<F>(
+    http: &reqwest::Client,
+    config: &KioskConfig,
+    opts: &KioskSessionOptions,
+    tokens: &CognitoTokens,
+    pre_probed_printer: Option<&PrinterInfo>,
+    cancel: CancellationToken,
+    mut on_event: F,
+) -> Result<KioskSessionOutcome, KioskJobFailure>
+where
+    F: FnMut(KioskEvent),
+{
+    let normalized_code = opts.code.trim().to_ascii_uppercase();
+    if normalized_code.is_empty() {
+        return Err(KioskJobFailure {
+            stage: KioskStage::Validation,
+            error: KioskFlowError::EmptyCode,
+            print_used_up: false,
+        });
+    }
+
+    let kiosk_id = tokens.sub.clone();
+
+    // 1. Validate allowlist always; reuse pre-probed info when supplied, otherwise probe now.
+    let printer = match pre_probed_printer {
+        Some(info) => {
+            if let Err(err) = resolve_ipp_http_url(&opts.printer_uri, opts.allow_local_mock_ipp) {
+                return Err(KioskJobFailure {
+                    stage: KioskStage::PrinterProbe,
+                    error: err.into(),
+                    print_used_up: false,
+                });
+            }
+            info.clone()
+        }
+        None => match probe_or_fallback_printer(
+            http,
+            &opts.printer_uri,
+            opts.allow_local_mock_ipp,
+            opts.allow_unknown_printer,
+        )
+        .await
+        {
+            Ok(info) => info,
+            Err(error) => {
+                return Err(KioskJobFailure {
+                    stage: KioskStage::PrinterProbe,
+                    error,
+                    print_used_up: false,
+                });
+            }
+        },
+    };
+
+    if cancel.is_cancelled() {
+        return Err(KioskJobFailure {
+            stage: KioskStage::Keygen,
+            error: KioskFlowError::Cancelled,
+            print_used_up: false,
+        });
+    }
+
+    // 2. Generate ephemeral X25519 keypair in locked RAM.
+    let mut keypair = match KioskKeypair::generate() {
+        Ok(kp) => kp,
+        Err(err) => {
+            return Err(KioskJobFailure {
+                stage: KioskStage::Keygen,
+                error: err.into(),
+                print_used_up: false,
+            });
+        }
+    };
+    let key_pinned = keypair.key_pinned();
+
+    // 3. Connect WebSocket with ACCESS token (`?role=kiosk&token=...`).
+    let mut ws = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            keypair.wipe_secret();
+            return Err(KioskJobFailure {
+                stage: KioskStage::Connect,
+                error: KioskFlowError::Cancelled,
+                print_used_up: false,
+            });
+        }
+        res = KioskWsClient::connect(&config.ws_url, tokens.access_token.as_str()) => match res {
+            Ok(client) => client,
+            Err(err) => {
+                keypair.wipe_secret();
+                return Err(KioskJobFailure {
+                    stage: KioskStage::Connect,
+                    error: err.into(),
+                    print_used_up: false,
+                });
+            }
+        }
+    };
+
+    // 4. Pair with the release code as kiosk_id = sub.
+    let paired = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            keypair.wipe_secret();
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Pair,
+                error: KioskFlowError::Cancelled,
+                print_used_up: false,
+            });
+        }
+        res = ws.pair(&normalized_code, &kiosk_id) => match res {
+            Ok(p) => p,
+            Err(err) => {
+                keypair.wipe_secret();
+                let _ = ws.close().await;
+                return Err(KioskJobFailure {
+                    stage: KioskStage::Pair,
+                    error: err.into(),
+                    print_used_up: false,
+                });
+            }
+        }
+    };
+    on_event(KioskEvent::Paired {
+        session_id: paired.session_id.clone(),
+    });
+
+    // 5. Publish pk_kiosk_b64 + printer class/name to owner.
+    let pk_b64 = keypair.public_key_b64();
+    let pubkey_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            keypair.wipe_secret();
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Pubkey,
+                error: KioskFlowError::Cancelled,
+                print_used_up: false,
+            });
+        }
+        res = ws.send_kiosk_pubkey(&pk_b64, &printer) => res,
+    };
+    if let Err(err) = pubkey_res {
+        keypair.wipe_secret();
+        let _ = ws.close().await;
+        return Err(KioskJobFailure {
+            stage: KioskStage::Pubkey,
+            error: err.into(),
+            print_used_up: false,
+        });
+    }
+    on_event(KioskEvent::PubkeySent { key_pinned });
+
+    let timeout = Duration::from_secs(opts.approval_timeout_secs);
+    on_event(KioskEvent::WaitingForApproval { timeout });
+
+    // 6. Wait for owner approval & KWRAP-v1 key.relayed (wipe keypair immediately on cancel/deny/timeout/err).
+    let relayed_key = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            keypair.wipe_secret();
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::WaitingForApproval,
+                error: KioskFlowError::Cancelled,
+                print_used_up: false,
+            });
+        }
+        res = ws.wait_for_key_relay(&paired.session_id, timeout, |status| {
+            if status == "session.approved" {
+                on_event(KioskEvent::Approved);
+            }
+        }) => match res {
+            Ok(relayed) => relayed,
+            Err(err) => {
+                keypair.wipe_secret();
+                let _ = ws.close().await;
+                return Err(KioskJobFailure {
+                    stage: KioskStage::WaitingForApproval,
+                    error: err.into(),
+                    print_used_up: false,
+                });
+            }
+        }
+    };
+    on_event(KioskEvent::KeyRelayed);
+
+    // Never burn the single-use code if the operator cancelled just as the key arrived.
+    if cancel.is_cancelled() {
+        drop(relayed_key);
+        keypair.wipe_secret();
+        let _ = ws.close().await;
+        return Err(KioskJobFailure {
+            stage: KioskStage::Pickup,
+            error: KioskFlowError::Cancelled,
+            print_used_up: false,
+        });
+    }
+
+    // 7. HTTP pickup with Cognito ID token (`Authorization: Bearer <IdToken>`).
+    let pickup_resp = match request_pickup(
+        http,
+        &config.http_base_url,
+        tokens.id_token.as_str(),
+        &normalized_code,
+        &kiosk_id,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            drop(relayed_key);
+            keypair.wipe_secret();
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Pickup,
+                error: err.into(),
+                print_used_up: false,
+            });
+        }
+    };
+    // Pickup returned 200: the single-use print pass is now consumed.
+    on_event(KioskEvent::PickedUp);
+
+    if pickup_resp.session_id != paired.session_id {
+        drop(relayed_key);
+        keypair.wipe_secret();
+        let _ = ws.close().await;
+        return Err(KioskJobFailure {
+            stage: KioskStage::Pickup,
+            error: KioskFlowError::SessionMismatch {
+                expected: paired.session_id,
+                actual: pickup_resp.session_id,
+            },
+            print_used_up: true,
+        });
+    }
+
+    // 8. Stream encrypted `.zt` envelope directly into RAM (zero disk writes).
+    let mut ciphertext = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            drop(relayed_key);
+            keypair.wipe_secret();
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Download,
+                error: KioskFlowError::Cancelled,
+                print_used_up: true,
+            });
+        }
+        res = download_ephemeral_ciphertext(
+            http,
+            &pickup_resp.ephemeral_get_url,
+            config.max_document_bytes,
+        ) => match res {
+            Ok(buf) => buf,
+            Err(err) => {
+                drop(relayed_key);
+                keypair.wipe_secret();
+                let _ = ws.close().await;
+                return Err(KioskJobFailure {
+                    stage: KioskStage::Download,
+                    error: err.into(),
+                    print_used_up: true,
+                });
+            }
+        }
+    };
+    on_event(KioskEvent::Downloaded {
+        bytes: ciphertext.len(),
+    });
+
+    // 9. Unwrap K_doc and decrypt document into locked RAM (wipes k_doc & ciphertext immediately).
+    let mut job = match unwrap_and_decrypt_in_ram(
+        &mut keypair,
+        &relayed_key.wrapped_key_b64,
+        &paired.session_id,
+        &mut ciphertext,
+    ) {
+        Ok(job) => job,
+        Err(err) => {
+            drop(relayed_key);
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Decrypt,
+                error: err.into(),
+                print_used_up: true,
+            });
+        }
+    };
+    drop(relayed_key);
+
+    // 10. Build redacted pre-wipe RAM telemetry view (zero plaintext, zero keys).
+    let document_format = detect_document_format(job.plaintext().as_slice()).to_string();
+    let page_estimate = crate::pdf_meta::estimate_pdf_pages(job.plaintext().as_slice());
+    let pre_view = PreWipeView {
+        session_id: paired.session_id.clone(),
+        kiosk_id: kiosk_id.clone(),
+        buffer_addr_hex: job.buffer_addr_hex().to_string(),
+        byte_len: job.byte_len(),
+        key_pinned: job.key_pinned(),
+        buffer_pinned: job.buffer_pinned(),
+        sha256_hex: job.sha256_hex().to_string(),
+        printer_name: printer.name.clone(),
+        printer_class: printer.class,
+        document_format,
+    };
+    let pre_wipe_panel = render_pre_wipe_panel(&pre_view, opts.use_color);
+    on_event(KioskEvent::PageEstimate(page_estimate));
+    on_event(KioskEvent::Decrypted(pre_view));
+
+    // 11. Stream locked buffer over IPP port 631 (hardcoded copies=1, zero spool files).
+    let print_res = print_locked_buffer(
+        http,
+        &opts.printer_uri,
+        job.plaintext(),
+        opts.allow_local_mock_ipp,
+    )
+    .await;
+
+    // 12. CRITICAL: Immediately wipe plaintext + keypair via volatile reads even if IPP failed!
+    let telemetry = job.wipe_and_build_telemetry(&mut keypair, &paired.session_id, &kiosk_id);
+    on_event(KioskEvent::Wiped(telemetry.clone()));
+
+    let print_result = match print_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = ws.close().await;
+            return Err(KioskJobFailure {
+                stage: KioskStage::Print,
+                error: err.into(),
+                print_used_up: true,
+            });
+        }
+    };
+    on_event(KioskEvent::Printed(print_result.clone()));
+
+    // 13. Send WS wipe-attestation with honest pin telemetry & plaintext sha256_hex.
+    let attestation_sent = ws.send_wipe_attestation(&telemetry).await.is_ok();
+    on_event(KioskEvent::AttestationSent(attestation_sent));
+    let wipe_panel = render_wipe_panel(&telemetry, Some(attestation_sent), opts.use_color);
+    let _ = ws.close().await;
+
+    if !telemetry.verified_zero {
+        return Err(KioskJobFailure {
+            stage: KioskStage::Wipe,
+            error: KioskFlowError::WipeVerificationFailed {
+                non_zero_remaining: telemetry.non_zero_remaining,
+            },
+            print_used_up: true,
+        });
+    }
+
+    Ok(KioskSessionOutcome {
+        session_id: paired.session_id,
+        kiosk_id,
+        printer,
+        print_result,
+        telemetry,
+        attestation_sent,
+        pre_wipe_panel,
+        wipe_panel,
+    })
+}
+
 /// Runs a full end-to-end single-use print session, writing live status and panels to stdout.
 pub async fn run_kiosk_session(
     config: &KioskConfig,
@@ -148,8 +621,7 @@ pub async fn run_kiosk_session_with_output<W: Write>(
     )
     .await?;
     drop(creds);
-    let kiosk_id = tokens.sub.clone();
-    let _ = writeln!(out, "KIOSK_SUB={kiosk_id}");
+    let _ = writeln!(out, "KIOSK_SUB={}", tokens.sub);
 
     // 2. Probe IPP printer on port 631 (allowlist enforced).
     let printer = probe_or_fallback_printer(
@@ -166,191 +638,130 @@ pub async fn run_kiosk_session_with_output<W: Write>(
         printer.class.as_wire_str()
     );
 
-    // 3. Generate ephemeral X25519 keypair in locked RAM.
-    let mut keypair = KioskKeypair::generate()?;
-    let _ = writeln!(
-        out,
-        "KEYPAIR_READY=true KEY_PINNED={}",
-        keypair.key_pinned()
-    );
-
-    // 4. Connect WebSocket with ACCESS token (`?role=kiosk&token=...`).
-    let mut ws = match KioskWsClient::connect(&config.ws_url, tokens.access_token.as_str()).await {
-        Ok(client) => client,
-        Err(err) => {
-            keypair.wipe_secret();
-            return Err(err.into());
-        }
-    };
-
-    // 5. Pair with the release code as kiosk_id = sub.
-    let paired = match ws.pair(&normalized_code, &kiosk_id).await {
-        Ok(p) => p,
-        Err(err) => {
-            keypair.wipe_secret();
-            let _ = ws.close().await;
-            return Err(err.into());
-        }
-    };
-    let _ = writeln!(out, "SESSION_PAIRED={}", paired.session_id);
-
-    // 6. Publish pk_kiosk_b64 + printer class/name to owner.
-    if let Err(err) = ws
-        .send_kiosk_pubkey(&keypair.public_key_b64(), &printer)
-        .await
-    {
-        keypair.wipe_secret();
-        let _ = ws.close().await;
-        return Err(err.into());
-    }
-    let _ = writeln!(
-        out,
-        "WAITING_FOR_APPROVAL timeout={}s",
-        opts.approval_timeout_secs
-    );
-    let _ = out.flush();
-
-    // 7. Wait for owner approval & KWRAP-v1 key.relayed (wipe keypair immediately on deny/timeout/err).
-    let timeout = Duration::from_secs(opts.approval_timeout_secs);
-    let relayed_key = match ws
-        .wait_for_key_relay(&paired.session_id, timeout, |status| {
-            let _ = writeln!(out, "WS_STATUS={status}");
-            let _ = out.flush();
-        })
-        .await
-    {
-        Ok(relayed) => relayed,
-        Err(err) => {
-            keypair.wipe_secret();
-            let _ = ws.close().await;
-            return Err(err.into());
-        }
-    };
-
-    // 8. HTTP pickup with Cognito ID token (`Authorization: Bearer <IdToken>`).
-    let pickup_resp = match request_pickup(
+    let mut latest_telemetry: Option<WipeTelemetry> = None;
+    let use_color = opts.use_color;
+    let res = run_kiosk_session_with_events(
         &http,
-        &config.http_base_url,
-        tokens.id_token.as_str(),
-        &normalized_code,
-        &kiosk_id,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            drop(relayed_key);
-            keypair.wipe_secret();
-            let _ = ws.close().await;
-            return Err(err.into());
-        }
-    };
-
-    if pickup_resp.session_id != paired.session_id {
-        drop(relayed_key);
-        keypair.wipe_secret();
-        let _ = ws.close().await;
-        return Err(KioskFlowError::SessionMismatch {
-            expected: paired.session_id,
-            actual: pickup_resp.session_id,
-        });
-    }
-
-    // 9. Stream encrypted `.zt` envelope directly into RAM (zero disk writes).
-    let mut ciphertext = match download_ephemeral_ciphertext(
-        &http,
-        &pickup_resp.ephemeral_get_url,
-        config.max_document_bytes,
-    )
-    .await
-    {
-        Ok(buf) => buf,
-        Err(err) => {
-            drop(relayed_key);
-            keypair.wipe_secret();
-            let _ = ws.close().await;
-            return Err(err.into());
-        }
-    };
-
-    // 10. Unwrap K_doc and decrypt document into locked RAM (wipes k_doc & ciphertext immediately).
-    let mut job = match unwrap_and_decrypt_in_ram(
-        &mut keypair,
-        &relayed_key.wrapped_key_b64,
-        &paired.session_id,
-        &mut ciphertext,
-    ) {
-        Ok(job) => job,
-        Err(err) => {
-            drop(relayed_key);
-            let _ = ws.close().await;
-            return Err(err.into());
-        }
-    };
-    drop(relayed_key);
-
-    // 11. Render redacted pre-wipe RAM telemetry panel.
-    let document_format = detect_document_format(job.plaintext().as_slice()).to_string();
-    let pre_view = PreWipeView {
-        session_id: paired.session_id.clone(),
-        kiosk_id: kiosk_id.clone(),
-        buffer_addr_hex: job.buffer_addr_hex().to_string(),
-        byte_len: job.byte_len(),
-        key_pinned: job.key_pinned(),
-        buffer_pinned: job.buffer_pinned(),
-        sha256_hex: job.sha256_hex().to_string(),
-        printer_name: printer.name.clone(),
-        printer_class: printer.class,
-        document_format,
-    };
-    let pre_wipe_panel = render_pre_wipe_panel(&pre_view, opts.use_color);
-    let _ = writeln!(out, "{pre_wipe_panel}");
-    let _ = out.flush();
-
-    // 12. Stream locked buffer over IPP port 631 (hardcoded copies=1, zero spool files).
-    let print_res = print_locked_buffer(
-        &http,
-        &opts.printer_uri,
-        job.plaintext(),
-        opts.allow_local_mock_ipp,
+        config,
+        opts,
+        &tokens,
+        Some(&printer),
+        CancellationToken::new(),
+        |event| match event {
+            KioskEvent::Paired { session_id } => {
+                let _ = writeln!(out, "SESSION_PAIRED={session_id}");
+            }
+            KioskEvent::PubkeySent { key_pinned } => {
+                let _ = writeln!(out, "KEYPAIR_READY=true KEY_PINNED={key_pinned}");
+            }
+            KioskEvent::WaitingForApproval { timeout } => {
+                let _ = writeln!(out, "WAITING_FOR_APPROVAL timeout={}s", timeout.as_secs());
+                let _ = out.flush();
+            }
+            KioskEvent::Approved => {
+                let _ = writeln!(out, "WS_STATUS=session.approved");
+                let _ = out.flush();
+            }
+            KioskEvent::Decrypted(pre_view) => {
+                let pre_wipe_panel = render_pre_wipe_panel(&pre_view, use_color);
+                let _ = writeln!(out, "{pre_wipe_panel}");
+                let _ = out.flush();
+            }
+            KioskEvent::Wiped(telemetry) => {
+                latest_telemetry = Some(telemetry);
+            }
+            KioskEvent::AttestationSent(sent) => {
+                if let Some(ref telemetry) = latest_telemetry {
+                    let panel = render_wipe_panel(telemetry, Some(sent), use_color);
+                    let _ = writeln!(out, "{panel}");
+                    let _ = out.flush();
+                }
+            }
+            KioskEvent::KeyRelayed
+            | KioskEvent::PickedUp
+            | KioskEvent::Downloaded { .. }
+            | KioskEvent::PageEstimate(_)
+            | KioskEvent::Printed(_)
+            | KioskEvent::Failed { .. } => {}
+        },
     )
     .await;
 
-    // 13. CRITICAL: Immediately wipe plaintext + keypair via volatile reads even if IPP failed!
-    let telemetry = job.wipe_and_build_telemetry(&mut keypair, &paired.session_id, &kiosk_id);
-
-    let print_result = match print_res {
-        Ok(res) => res,
-        Err(err) => {
-            let panel = render_wipe_panel(&telemetry, None, opts.use_color);
-            let _ = writeln!(out, "{panel}");
-            let _ = out.flush();
-            let _ = ws.close().await;
-            return Err(err.into());
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(failure) => {
+            if matches!(failure.stage, KioskStage::Print) {
+                if let Some(ref telemetry) = latest_telemetry {
+                    let panel = render_wipe_panel(telemetry, None, use_color);
+                    let _ = writeln!(out, "{panel}");
+                    let _ = out.flush();
+                }
+            }
+            Err(failure.error)
         }
-    };
+    }
+}
 
-    // 14. Send WS wipe-attestation with honest pin telemetry & plaintext sha256_hex.
-    let attestation_sent = ws.send_wipe_attestation(&telemetry).await.is_ok();
-    let wipe_panel = render_wipe_panel(&telemetry, Some(attestation_sent), opts.use_color);
-    let _ = writeln!(out, "{wipe_panel}");
-    let _ = out.flush();
-    let _ = ws.close().await;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ws_client::redact_sensitive;
+    use zeroize::Zeroizing;
 
-    if !telemetry.verified_zero {
-        return Err(KioskFlowError::WipeVerificationFailed {
-            non_zero_remaining: telemetry.non_zero_remaining,
-        });
+    #[test]
+    fn redact_sensitive_strips_query_token_and_bearer() {
+        let raw = "failed GET wss://x.test/prod?role=kiosk&token=secret.jwt.here Authorization: Bearer eyJhbGciOi.abc.def end";
+        let redacted = redact_sensitive(raw);
+        assert!(!redacted.contains("secret.jwt.here"));
+        assert!(!redacted.contains("eyJhbGciOi.abc.def"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
     }
 
-    Ok(KioskSessionOutcome {
-        session_id: paired.session_id,
-        kiosk_id,
-        printer,
-        print_result,
-        telemetry,
-        attestation_sent,
-        pre_wipe_panel,
-        wipe_panel,
-    })
+    #[tokio::test]
+    async fn cancelled_token_aborts_before_keygen_or_network() {
+        let http = build_http_client().expect("http client");
+        let config = KioskConfig::default();
+        let opts = KioskSessionOptions {
+            code: "ZT9K2M4P".to_string(),
+            printer_uri: "ipp://192.168.1.50/ipp/print".to_string(),
+            credentials_file: None,
+            allow_local_mock_ipp: false,
+            allow_unknown_printer: false,
+            use_color: false,
+            approval_timeout_secs: 5,
+        };
+        let tokens = CognitoTokens {
+            id_token: Zeroizing::new("id".to_string()),
+            access_token: Zeroizing::new("access".to_string()),
+            refresh_token: None,
+            sub: "kiosk-sub".to_string(),
+            expires_at_epoch: u64::MAX,
+        };
+        let printer = PrinterInfo {
+            name: "HP LaserJet".to_string(),
+            class: PrinterClass::DirectRamOnlyIpp,
+            uri: "ipp://192.168.1.50:631/ipp/print".to_string(),
+            make_and_model: None,
+            supported_formats: vec!["application/pdf".to_string()],
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = run_kiosk_session_with_events(
+            &http,
+            &config,
+            &opts,
+            &tokens,
+            Some(&printer),
+            cancel,
+            |_| {},
+        )
+        .await
+        .expect_err("pre-cancelled session must fail");
+
+        assert!(matches!(err.error, KioskFlowError::Cancelled));
+        assert!(!err.print_used_up);
+        assert_eq!(err.stage, KioskStage::Keygen);
+    }
 }

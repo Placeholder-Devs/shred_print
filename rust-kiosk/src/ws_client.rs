@@ -430,16 +430,29 @@ fn map_server_error(code: &str) -> WsError {
     }
 }
 
-/// Redacts any `token=<secret>` query parameter substrings from error text.
-fn redact_sensitive(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+/// Redacts any `token=<secret>` query parameter or `Bearer <secret>` header substrings from error text.
+pub fn redact_sensitive(input: &str) -> String {
+    let mut pass1 = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(idx) = rest.find("token=") {
-        out.push_str(&rest[..idx]);
-        out.push_str("token=[REDACTED]");
+        pass1.push_str(&rest[..idx]);
+        pass1.push_str("token=[REDACTED]");
         let after = &rest[idx + "token=".len()..];
         let end = after
             .find(|c: char| c == '&' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    pass1.push_str(rest);
+
+    let mut out = String::with_capacity(pass1.len());
+    let mut rest = pass1.as_str();
+    while let Some(idx) = rest.find("Bearer ") {
+        out.push_str(&rest[..idx]);
+        out.push_str("Bearer [REDACTED]");
+        let after = &rest[idx + "Bearer ".len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ','))
             .unwrap_or(after.len());
         rest = &after[end..];
     }

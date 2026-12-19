@@ -16,12 +16,16 @@ pub mod ipp;
 pub mod kiosk_flow;
 pub mod kwrap;
 pub mod locked_mem;
+pub mod pdf_meta;
 pub mod pickup;
 pub mod printer;
 pub mod types;
 pub mod wipe;
 pub mod wipe_panel;
 pub mod ws_client;
+
+#[cfg(feature = "gui")]
+pub mod gui;
 
 pub use crypto::{
     decrypt_envelope, CryptoError, AES_256_KEY_LEN, GCM_NONCE_LEN, GCM_TAG_LEN, MIN_ENVELOPE_LEN,
