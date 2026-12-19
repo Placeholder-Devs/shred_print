@@ -462,3 +462,203 @@ def test_end_to_end_timeout_shreds_and_blocks_pickup(env):
     assert approve["statusCode"] == 410
     code = _meta(sid)["code"]
     assert _http("POST", "/v1/sessions/pickup", {"code": code, "kiosk_id": "kiosk-01"}, user="kiosk-01")["statusCode"] == 410
+
+
+# --------------------------------------------------------------------------- KMS-signed receipt
+
+import base64  # noqa: E402
+from decimal import Decimal  # noqa: E402
+
+from cryptography.exceptions import InvalidSignature  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
+from cryptography.hazmat.primitives.serialization import load_der_public_key  # noqa: E402
+
+from api_fn import receipts as api_receipts  # noqa: E402
+from shredder_fn import receipt as receipt_mod  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_EDGE = {
+    "kiosk_id": "kiosk-01",
+    "kiosk_wipe_reported": True,
+    "key_pinned": True,
+    "buffer_pinned": False,
+    "wiped_bytes": 2048,
+    "attested_at": 1797500120,
+}
+
+
+@pytest.fixture
+def kms_key(env, monkeypatch):
+    key_arn = boto3.client("kms", region_name=REGION).create_key(
+        KeySpec="ECC_NIST_P256", KeyUsage="SIGN_VERIFY"
+    )["KeyMetadata"]["Arn"]
+    monkeypatch.setenv("RECEIPT_KEY_ID", key_arn)
+    shredder._KMS_CLIENT = None
+    api_receipts._KMS_CLIENT = None
+    api_receipts._PUBLIC_KEY_CACHE.clear()
+    return key_arn
+
+
+def _verify(receipt, public_key_der):
+    """What a phone / browser does: canonical JSON without signature_b64, ECDSA P-256 SHA-256."""
+    load_der_public_key(public_key_der).verify(
+        base64.b64decode(receipt["signature_b64"]),
+        receipt_mod.canonical_json(receipt),
+        ec.ECDSA(hashes.SHA256()),
+    )
+
+
+def _public_key_der(key_arn):
+    return boto3.client("kms", region_name=REGION).get_public_key(KeyId=key_arn)["PublicKey"]
+
+
+def _wiped_session(s3, session_id="sess-1"):
+    _put_session(session_id, status="WIPED", print_count=1)
+    _table().update_item(
+        Key={"pk": f"SESSION#{session_id}", "sk": "META"},
+        UpdateExpression="SET edge_attested = :e",
+        ExpressionAttributeValues={":e": _EDGE},
+    )
+    _put_object(s3, f"ephemeral/{session_id}/job-1.zt")
+
+
+def test_canonical_json_sorts_keys_drops_signature_and_converts_decimals():
+    data = {"b": Decimal("2"), "a": {"z": True, "y": None}, "signature_b64": "x"}
+    assert receipt_mod.canonical_json(data) == b'{"a":{"y":null,"z":true},"b":2}'
+    with pytest.raises(ValueError):
+        receipt_mod.canonical_json({"a": Decimal("1.5")})
+
+
+def test_print_shred_stores_signed_receipt_that_verifies(env, kms_key):
+    _, s3, _ = env
+    _wiped_session(s3)
+    before = int(time.time())
+    out = shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+    assert out["receipt_signed"] is True
+
+    meta = _meta("sess-1")
+    receipt = receipt_mod.to_plain(meta["receipt"])
+    assert set(receipt) == {
+        "receipt_version", "session_id", "cloud_proven", "edge_attested",
+        "kms_key_id", "signing_algorithm", "signature_b64",
+    }
+    assert receipt["receipt_version"] == "1"
+    assert receipt["session_id"] == "sess-1"
+    assert receipt["kms_key_id"] == kms_key
+    assert receipt["signing_algorithm"] == "ECDSA_SHA_256"
+    assert receipt["cloud_proven"] == receipt_mod.to_plain(meta["cloud_proven"])
+    assert receipt["cloud_proven"]["shred_reason"] == "PRINTED"
+    assert receipt["edge_attested"] == _EDGE, "edge values copied exactly, buffer_pinned=False kept honest"
+    _verify(receipt, _public_key_der(kms_key))
+
+    tampered = json.loads(json.dumps(receipt))
+    tampered["edge_attested"]["buffer_pinned"] = True
+    with pytest.raises(InvalidSignature):
+        _verify(tampered, _public_key_der(kms_key))
+
+    # The session item (and so the receipt) outlives the session's own expiry.
+    assert int(meta["ttl"]) >= before + shredder.DEFAULT_RECEIPT_RETENTION_SEC
+
+
+@pytest.mark.parametrize("status, reason", [("DENIED", "DENIED"), ("PENDING", "TIMEOUT")])
+def test_denied_or_timeout_receipt_has_null_edge_attested(env, kms_key, status, reason):
+    _put_session("sess-1", status=status)
+    shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": reason}, None)
+    receipt = receipt_mod.to_plain(_meta("sess-1")["receipt"])
+    assert receipt["edge_attested"] is None
+    assert receipt["cloud_proven"]["shred_reason"] == reason
+    _verify(receipt, _public_key_der(kms_key))
+
+
+def test_reshred_never_resigns_or_overwrites_receipt(env, kms_key, monkeypatch):
+    _, s3, _ = env
+    _wiped_session(s3)
+    shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+    first = _meta("sess-1")["receipt"]
+
+    calls = []
+    real_kms = shredder._get_kms_client()
+
+    class _Spy:
+        def sign(self, **kw):
+            calls.append(kw)
+            return real_kms.sign(**kw)
+
+    monkeypatch.setattr(shredder, "_KMS_CLIENT", _Spy())
+    time.sleep(1.1)
+    out = shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+    assert out["receipt_signed"] is True
+    assert calls == [], "a stored receipt is never signed again"
+    assert _meta("sess-1")["receipt"] == first
+
+
+def test_kms_failure_fails_the_task_so_step_functions_retries(env, kms_key, monkeypatch):
+    _, s3, _ = env
+    _wiped_session(s3)
+
+    class _Down:
+        def sign(self, **_kw):
+            raise ClientError({"Error": {"Code": "KMSInternalException", "Message": "down"}}, "Sign")
+
+    monkeypatch.setattr(shredder, "_KMS_CLIENT", _Down())
+    with pytest.raises(ClientError):
+        shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+    assert _keys(s3, "ephemeral/sess-1/") == [], "the S3 copy is deleted before signing"
+    assert "receipt" not in _meta("sess-1")
+
+    monkeypatch.setattr(shredder, "_KMS_CLIENT", None)  # KMS back: the retry signs
+    shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+    assert "receipt" in _meta("sess-1")
+
+
+def test_no_receipt_key_configured_means_no_receipt(env):
+    _put_session("sess-1", status="DENIED")
+    out = shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "DENIED"}, None)
+    assert out["receipt_signed"] is False
+    assert "receipt" not in _meta("sess-1")
+
+
+def test_receipt_route_owner_only_409_until_shredded(env, kms_key):
+    _, s3, _ = env
+    _wiped_session(s3)
+    path = "/v1/sessions/sess-1/receipt"
+    params = {"session_id": "sess-1"}
+
+    not_ready = _http("GET", path, {}, path_params=params)
+    assert not_ready["statusCode"] == 409
+    assert json.loads(not_ready["body"])["error"] == "receipt_not_ready"
+
+    shredder.lambda_handler({"action": "shred", "session_id": "sess-1", "reason": "PRINTED"}, None)
+
+    assert _http("GET", path, {}, user="someone-else", path_params=params)["statusCode"] == 403
+    assert _http("GET", "/v1/sessions/nope/receipt", {}, path_params={"session_id": "nope"})["statusCode"] == 404
+    assert _http("GET", "/v1/sessions/../receipt", {}, path_params={"session_id": ".."})["statusCode"] == 400
+
+    ok = _http("GET", path, {}, path_params=params)
+    assert ok["statusCode"] == 200
+    receipt = json.loads(ok["body"])
+    assert "shred_task_token" not in ok["body"] and "sha256" not in ok["body"]
+
+    pk = _http("GET", "/v1/receipts/public-key", {})
+    assert pk["statusCode"] == 200
+    pk_body = json.loads(pk["body"])
+    assert pk_body["kms_key_id"] == receipt["kms_key_id"] == kms_key
+    assert pk_body["signing_algorithm"] == "ECDSA_SHA_256"
+    _verify(receipt, base64.b64decode(pk_body["public_key_spki_b64"]))
+
+
+def test_public_key_route_without_key_returns_503(env):
+    api_receipts._PUBLIC_KEY_CACHE.clear()
+    res = _http("GET", "/v1/receipts/public-key", {})
+    assert res["statusCode"] == 503
+    assert json.loads(res["body"])["error"] == "receipts_unavailable"
+
+
+def test_receipt_reference_vector_verifies():
+    """docs/receipt_test_vector.json: a sample signed with a TEST key, for client tests."""
+    vector = json.loads((REPO_ROOT / "docs" / "receipt_test_vector.json").read_text())
+    receipt = vector["receipt"]
+    assert receipt_mod.canonical_json(receipt).decode() == vector["canonical_json"]
+    _verify(receipt, base64.b64decode(vector["public_key_spki_b64"]))

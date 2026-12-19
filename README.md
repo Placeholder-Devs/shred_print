@@ -11,7 +11,7 @@ Zero-knowledge ephemeral cloud print system: documents are encrypted client-side
 - `policies/` — Cedar schema (`schema.cedarschema.json`), `pickup_policy.cedar`, and local `cedarpy` evaluation tests.
 - `rust-kiosk/` — Pure `zerotrace-core` library (page-aligned `mlock` / Windows `VirtualLock` buffers, ephemeral X25519 kiosk key + KWRAP-v1 unwrap, `aes-gcm`, `zeroize` volatile `0x00` wipe, printer allowlist) and `zerotrace-cli` (`decrypt-verify`, `gate`).
 - `android-vault/` — Kotlin Android app + pure-JVM `CryptoEnvelope` (`AES/GCM/NoPadding`), `KeyWrap` (KWRAP-v1, BouncyCastle X25519) and `VaultApiClient` (`MockWebServer` tested).
-- `docs/` — Deterministic cross-language reference vectors: `test_vector.json` (document envelope) and `kwrap_test_vector.json` (KWRAP-v1 key wrap).
+- `docs/` — Deterministic cross-language reference vectors: `test_vector.json` (document envelope), `kwrap_test_vector.json` (KWRAP-v1 key wrap) and `receipt_test_vector.json` (signed receipt, test key).
 - `scripts/` — Out-of-band AWS Secrets Manager seeding script (`seed_secrets.sh`) and the KWRAP-v1 vector generator (`gen_kwrap_vector.py`, Python `cryptography`).
 
 ---
@@ -132,8 +132,21 @@ Kiosk submits the short release `code` to obtain a one-time presigned GET URL fo
   - `404 Not Found`: Unknown code.
   - `429 Too Many Requests`: API Gateway edge throttling or lockout backoff.
 
+#### `GET /v1/sessions/{session_id}/receipt`
+**Owner-only** KMS-signed split Certificate of Destruction (§7), available once the shredder has run (§4b).
+- **Response (`200 OK`):** the receipt JSON from §7.
+- **Errors:** `409 receipt_not_ready` while the session is not shredded yet (retry every 2 s; a print or deny is shredded within seconds, a timeout `expires_at` + 15 s); `403 forbidden` if the caller is not the session owner; `404 not_found` unknown session; `400 invalid_session_id`.
+- The receipt is kept 7 days after the shred.
+
+#### `GET /v1/receipts/public-key`
+The receipt-signing public key, for verifying `signature_b64`. Any signed-in caller.
+- **Response (`200 OK`):** `{ "kms_key_id": "arn:aws:kms:ap-south-1:…", "signing_algorithm": "ECDSA_SHA_256", "public_key_spki_b64": "<base64 DER SubjectPublicKeyInfo, P-256>" }`
+- **Errors:** `503 receipts_unavailable` if the stack has no signing key configured.
+
 #### `GET /health`
 Returns `200 OK` `{ "status": "ok", "service": "zerotrace-api" }`.
+
+Browser calls (web portal): the HTTP API answers CORS preflights for the origins in CDK context `portalOrigins` (§8); headers `Authorization`, `Content-Type`; methods `GET`, `POST`.
 
 ---
 
@@ -170,6 +183,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 - The shred deletes every object under `ephemeral/<session_id>/`, checks the prefix is empty, then writes `cloud_proven = { s3_deleted, cedar_revoked, deleted_at, shred_reason, objects_deleted }` on the session item. It is idempotent: a re-run keeps the first `cloud_proven` (`if_not_exists`).
 - `EXPIRED` is a new session status: a `PENDING` or `APPROVED` session that timed out. Pickup, pair, approve and presign treat it like an expired session (`410`).
 - `shred_task_token` is the Step Functions task token, stored on the session while the workflow waits and removed after the shred. It is not a secret key, but clients never need it.
+- After writing `cloud_proven`, `ShredderFn` builds the split receipt (§7), signs it with the stack's KMS key and stores it as `receipt` on the session item, then moves the item's `ttl` to 7 days after the shred so the owner can still fetch it. It is signed once: a re-run never re-signs or replaces it. If KMS fails, the task fails and Step Functions retries the (idempotent) shred.
 - The `vault/` lane is never touched by the shredder (its IAM is limited to `ephemeral/*`).
 
 ---
@@ -182,7 +196,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 
 | Entity | `pk` | `sk` | `GSI1PK` | `GSI1SK` | Key Attributes |
 |---|---|---|---|---|---|
-| **Session** | `SESSION#<session_id>` | `META` | `CODE#<code>` | `SESSION#<session_id>` | `session_id`, `code`, `owner_id`, `doc_key`, `ephemeral_key`, `status`, `owner_approved`, `max_prints` (`1`), `print_count` (`0\|1`), `failed_attempts`, `max_attempts`, `expires_at`, `ttl`, `paired_connection_id`, `paired_kiosk_id`, `edge_attested`, `cloud_proven`, `shred_task_token` |
+| **Session** | `SESSION#<session_id>` | `META` | `CODE#<code>` | `SESSION#<session_id>` | `session_id`, `code`, `owner_id`, `doc_key`, `ephemeral_key`, `status`, `owner_approved`, `max_prints` (`1`), `print_count` (`0\|1`), `failed_attempts`, `max_attempts`, `expires_at`, `ttl`, `paired_connection_id`, `paired_kiosk_id`, `edge_attested`, `cloud_proven`, `shred_task_token`, `receipt` |
 | **Code Lookup** | `CODE#<code>` | `SESSION` | — | — | `session_id`, `expires_at`, `ttl` |
 | **WS Connection** | `CONN#<connection_id>` | `META` | — | — | `connection_id`, `session_id`, `role`, `user_id`, `ttl` |
 | **Session↔Conn** | `SESSION#<session_id>` | `CONN#<connection_id>` | — | — | `connection_id`, `role`, `ttl` |
@@ -198,7 +212,7 @@ One Standard Step Functions execution per session (execution name = `session_id`
 
 ---
 
-### 7. Certificate of Destruction (split receipt, KMS-signed on Day 3)
+### 7. Certificate of Destruction (split receipt, KMS-signed)
 
 KMS can only vouch for what AWS itself did. The receipt therefore never claims cloud proof of what happened in an untrusted shop PC's RAM:
 
@@ -209,7 +223,9 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
   "cloud_proven": {
     "s3_deleted": true,
     "cedar_revoked": true,
-    "deleted_at": 1797500123
+    "deleted_at": 1797500123,
+    "shred_reason": "PRINTED",
+    "objects_deleted": 1
   },
   "edge_attested": {
     "kiosk_id": "kiosk-01",
@@ -225,7 +241,18 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
 }
 ```
 
-`signature_b64` covers the canonical JSON (sorted keys, no whitespace) of every other field. `edge_attested` is copied from the session's `edge_attested` map written by `wipe-attestation`.
+- `cloud_proven` = what AWS did (copied from the session, §4b). `shred_reason` is `PRINTED`, `DENIED` or `TIMEOUT`.
+- `edge_attested` = what the kiosk reported in `wipe-attestation`, copied exactly; AWS cannot verify it. It is `null` when nothing was printed (`DENIED`, `TIMEOUT`).
+- Every value is an ASCII string, an integer, a boolean or `null` (no decimals). Times are Unix seconds.
+- Signed by an asymmetric KMS key (`ECC_NIST_P256`, `ECDSA_SHA_256`, message type `RAW`). Only `ShredderFn` may sign; `ApiFn` may only read the public key.
+
+**Verifying `signature_b64`:**
+1. Remove `signature_b64`; serialize the rest as canonical JSON: keys sorted at every level, no whitespace (separators `,` and `:`), UTF-8. Python: `json.dumps(r, sort_keys=True, separators=(",", ":")).encode()`. Build it yourself in other languages: libraries keep their own key order.
+2. Verify ECDSA P-256 / SHA-256 over those bytes with `public_key_spki_b64` from `GET /v1/receipts/public-key`. `signature_b64` is base64 of a **DER** signature.
+   - Android/JCA: `KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spki))`, `Signature.getInstance("SHA256withECDSA")` (accepts DER).
+   - Browser WebCrypto: `importKey("spki", …, {name: "ECDSA", namedCurve: "P-256"})`, `verify({name: "ECDSA", hash: "SHA-256"})`. WebCrypto expects raw `r || s` (64 bytes): convert DER to raw first (drop a leading `0x00` from `r`/`s`, left-pad each to 32 bytes).
+
+**Test vector:** `docs/receipt_test_vector.json` is a sample receipt signed with a throwaway **test** key (not the live key), with its `public_key_spki_b64` and the exact `canonical_json` bytes. Client tests should verify it.
 
 ---
 
@@ -236,6 +263,7 @@ KMS can only vouch for what AWS itself did. The receipt therefore never claims c
 | `allow_dev_auth` | `false` (in `cdk.json`) | `false` attaches the Cognito JWT authorizer to HTTP routes, requires a verified Cognito access token on WebSocket `$connect`, and ignores `X-ZeroTrace-Dev-Auth`. Pass `-c allow_dev_auth=true` only for local/dev stacks. |
 | `printTtlSec` | `60` | Default print-session TTL (`DEFAULT_PRINT_TTL_SEC`). |
 | `enableCloudVault` | `false` | `true` routes `POST /v1/presign/vault` (`[OPTIONAL]` cloud backup). |
+| `portalOrigins` | `http://localhost:8080` | Comma-separated browser origins allowed by CORS on the HTTP API (web portal). |
 
 No `reserved_concurrent_executions` or provisioned concurrency anywhere (fresh accounts cap regional concurrency at 10).
 

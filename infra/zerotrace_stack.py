@@ -8,6 +8,7 @@ from aws_cdk import (
     aws_apigatewayv2_authorizers as apigwv2_authorizers,
     aws_apigatewayv2_integrations as apigwv2_integrations,
     aws_dynamodb as dynamodb,
+    aws_kms as kms,
     aws_lambda as _lambda,
     aws_lambda_event_sources as lambda_event_sources,
     aws_logs as logs,
@@ -37,6 +38,8 @@ class ZeroTraceStack(cdk.Stack):
       - ``printTtlSec`` (default ``60``): default print-session TTL in seconds.
       - ``enableCloudVault`` (default ``false``): [OPTIONAL] encrypted S3 ``vault/``
         backup. Off by default (Phone-Only Vault).
+      - ``portalOrigins`` (default ``http://localhost:8080``): comma-separated browser
+        origins allowed by CORS on the HTTP API (the web portal).
 
     No reserved or provisioned concurrency is set anywhere: fresh AWS accounts cap
     regional Lambda concurrency at 10 and such settings fail the deploy.
@@ -50,6 +53,13 @@ class ZeroTraceStack(cdk.Stack):
         enable_cloud_vault = str(
             self.node.try_get_context("enableCloudVault") or "false"
         ).lower()
+        portal_origins = [
+            o.strip()
+            for o in str(
+                self.node.try_get_context("portalOrigins") or "http://localhost:8080"
+            ).split(",")
+            if o.strip()
+        ]
         backend_dir = str((Path(__file__).resolve().parent.parent / "backend").resolve())
 
         # Cognito User Pool + Verified Permissions (Cedar). Construct ID unchanged
@@ -124,6 +134,18 @@ class ZeroTraceStack(cdk.Stack):
             projection_type=dynamodb.ProjectionType.ALL,
         )
 
+        # Asymmetric KMS key that signs the split Certificate of Destruction
+        # (README §7). Only ShredderFn may sign; ApiFn may only read the public key.
+        receipt_key = kms.Key(
+            self,
+            "ReceiptSigningKey",
+            description="Shred Print: signs split destruction receipts (ECDSA_SHA_256)",
+            key_spec=kms.KeySpec.ECC_NIST_P256,
+            key_usage=kms.KeyUsage.SIGN_VERIFY,
+            pending_window=cdk.Duration.days(7),
+            removal_policy=cdk.RemovalPolicy.DESTROY,
+        )
+
         # CloudWatch LogGroups with 1-week retention and DESTROY policy.
         api_log_group = logs.LogGroup(
             self,
@@ -162,6 +184,7 @@ class ZeroTraceStack(cdk.Stack):
                 "DEFAULT_PRINT_TTL_SEC": print_ttl_sec,
                 "ENABLE_CLOUD_VAULT": enable_cloud_vault,
                 "POLICY_STORE_ID": auth.policy_store_id,
+                "RECEIPT_KEY_ID": receipt_key.key_arn,
             },
         )
 
@@ -189,14 +212,27 @@ class ZeroTraceStack(cdk.Stack):
         table.grant_read_write_data(ws_router_fn)
         # Ready for Day-2 Cedar wiring in the pickup path.
         auth.grant_is_authorized(api_fn)
+        receipt_key.grant(api_fn, "kms:GetPublicKey")
 
-        self._add_shredder(table, bucket, lambda_code)
+        self._add_shredder(table, bucket, lambda_code, receipt_key)
 
         # HTTP API Gateway v2 with stage throttling (rate=20, burst=40).
         http_api = apigwv2.HttpApi(
             self,
             "ZeroTraceHttpApi",
             create_default_stage=False,
+            # Lets the web portal call the API from a browser. API Gateway answers
+            # the OPTIONS preflight itself, before the JWT authorizer runs.
+            cors_preflight=apigwv2.CorsPreflightOptions(
+                allow_origins=portal_origins,
+                allow_methods=[
+                    apigwv2.CorsHttpMethod.GET,
+                    apigwv2.CorsHttpMethod.POST,
+                    apigwv2.CorsHttpMethod.OPTIONS,
+                ],
+                allow_headers=["Authorization", "Content-Type"],
+                max_age=cdk.Duration.hours(1),
+            ),
         )
         http_stage = apigwv2.HttpStage(
             self,
@@ -232,6 +268,8 @@ class ZeroTraceStack(cdk.Stack):
             (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/approve"),
             (apigwv2.HttpMethod.POST, "/v1/sessions/{session_id}/deny"),
             (apigwv2.HttpMethod.POST, "/v1/sessions/pickup"),
+            (apigwv2.HttpMethod.GET, "/v1/sessions/{session_id}/receipt"),
+            (apigwv2.HttpMethod.GET, "/v1/receipts/public-key"),
         ]
         if enable_cloud_vault != "true":
             http_routes.remove((apigwv2.HttpMethod.POST, "/v1/presign/vault"))
@@ -297,9 +335,14 @@ class ZeroTraceStack(cdk.Stack):
         cdk.CfnOutput(self, "WsApiUrl", value=ws_stage.url)
         cdk.CfnOutput(self, "BucketName", value=bucket.bucket_name)
         cdk.CfnOutput(self, "TableName", value=table.table_name)
+        cdk.CfnOutput(self, "ReceiptKeyArn", value=receipt_key.key_arn)
 
     def _add_shredder(
-        self, table: dynamodb.Table, bucket: s3.Bucket, lambda_code: _lambda.Code
+        self,
+        table: dynamodb.Table,
+        bucket: s3.Bucket,
+        lambda_code: _lambda.Code,
+        receipt_key: kms.Key,
     ) -> None:
         """Step Functions shredder: delete ephemeral/<session_id>/ on print, deny or timeout.
 
@@ -334,8 +377,11 @@ class ZeroTraceStack(cdk.Stack):
             environment={
                 "TABLE_NAME": table.table_name,
                 "BUCKET_NAME": bucket.bucket_name,
+                "RECEIPT_KEY_ID": receipt_key.key_arn,
             },
         )
+        # Signs the receipt after each shred (sign only: no decrypt, no admin).
+        receipt_key.grant(shredder_fn, "kms:Sign")
         # Only the ephemeral/ lane: list + delete, never the optional vault/.
         bucket.grant_read(shredder_fn, "ephemeral/*")
         bucket.grant_delete(shredder_fn, "ephemeral/*")

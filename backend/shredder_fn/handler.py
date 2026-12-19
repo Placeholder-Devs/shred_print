@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Mapping
 import boto3
 from botocore.exceptions import ClientError
 
+from shredder_fn import receipt as receipt_mod
+
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 VALID_REASONS = ("PRINTED", "DENIED", "TIMEOUT")
 # Sessions still in these states can no longer be picked up once shredded.
@@ -30,8 +32,13 @@ _EXPIRABLE_STATUSES = ("PENDING", "APPROVED")
 # Any of these means Cedar/the pickup path will refuse the session from now on.
 _REVOKED_STATUSES = ("WIPED", "DENIED", "EXPIRED", "CONSUMED")
 
+# After the shred, keep the session item (and its receipt) this long so the
+# owner can still fetch the receipt; the item's original ttl is its expiry.
+DEFAULT_RECEIPT_RETENTION_SEC = 7 * 24 * 3600
+
 _DDB_RESOURCE = None
 _S3_CLIENT = None
+_KMS_CLIENT = None
 
 
 class ShredderInputError(ValueError):
@@ -50,6 +57,48 @@ def _get_s3_client():
     if _S3_CLIENT is None:
         _S3_CLIENT = boto3.client("s3")
     return _S3_CLIENT
+
+
+def _get_kms_client():
+    global _KMS_CLIENT
+    if _KMS_CLIENT is None:
+        _KMS_CLIENT = boto3.client("kms")
+    return _KMS_CLIENT
+
+
+def _receipt_retention_sec() -> int:
+    try:
+        return max(0, int(os.environ.get("RECEIPT_RETENTION_SEC", DEFAULT_RECEIPT_RETENTION_SEC)))
+    except ValueError:
+        return DEFAULT_RECEIPT_RETENTION_SEC
+
+
+def _store_receipt(table, key: Mapping[str, str], now: int) -> bool:
+    """Sign and store the split receipt once. Returns True if a receipt is stored.
+
+    Idempotent: a session that already has a receipt is never re-signed, and
+    if_not_exists keeps the first one if two shreds race. Without
+    RECEIPT_KEY_ID (local tests/dev) no receipt is made.
+    """
+    key_id = os.environ.get("RECEIPT_KEY_ID", "").strip()
+    if not key_id:
+        return False
+    item = table.get_item(Key=key, ConsistentRead=True).get("Item")
+    if not item or "cloud_proven" not in item:
+        return False
+    if "receipt" in item:
+        return True
+    # Errors here (KMS down) fail the task so Step Functions retries the
+    # (idempotent) shred; the S3 delete above already happened.
+    signed = receipt_mod.sign_receipt(_get_kms_client(), item, key_id)
+    table.update_item(
+        Key=key,
+        UpdateExpression="SET receipt = if_not_exists(receipt, :r), #ttl = :ttl",
+        ConditionExpression="attribute_exists(pk)",
+        ExpressionAttributeNames={"#ttl": "ttl"},
+        ExpressionAttributeValues={":r": signed, ":ttl": now + _receipt_retention_sec()},
+    )
+    return True
 
 
 def _session_id(event: Mapping[str, Any]) -> str:
@@ -167,6 +216,8 @@ def _shred(event: Mapping[str, Any]) -> Dict[str, Any]:
             },
         )
 
+    receipt_signed = _store_receipt(table, key, now) if session_found else False
+
     return {
         "session_id": session_id,
         "reason": reason,
@@ -174,6 +225,7 @@ def _shred(event: Mapping[str, Any]) -> Dict[str, Any]:
         "cedar_revoked": cedar_revoked,
         "objects_deleted": objects_deleted,
         "session_found": session_found,
+        "receipt_signed": receipt_signed,
     }
 
 

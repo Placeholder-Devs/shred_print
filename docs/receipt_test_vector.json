@@ -1,0 +1,27 @@
+{
+  "description": "Sample Shred Print receipt (README \u00a77) signed with a throwaway TEST key, not the live KMS key. Verify: canonical_json = receipt without signature_b64, keys sorted at every level, no spaces, UTF-8; ECDSA P-256 + SHA-256; signature_b64 is a DER signature (WebCrypto needs raw r||s).",
+  "public_key_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEX2VfciqyWbwZgQ7NHrOUT24s1YRxWS4pAPnEOZJAGZTsL3PJsJa0gnUOaUXZt4OtptB3l0dRYseLI+Rrl9c1yg==",
+  "canonical_json": "{\"cloud_proven\":{\"cedar_revoked\":true,\"deleted_at\":1797500123,\"objects_deleted\":1,\"s3_deleted\":true,\"shred_reason\":\"PRINTED\"},\"edge_attested\":{\"attested_at\":1797500120,\"buffer_pinned\":false,\"key_pinned\":true,\"kiosk_id\":\"kiosk-test\",\"kiosk_wipe_reported\":true,\"wiped_bytes\":1024},\"kms_key_id\":\"arn:aws:kms:ap-south-1:000000000000:key/test-only-not-a-real-key\",\"receipt_version\":\"1\",\"session_id\":\"test-session-1\",\"signing_algorithm\":\"ECDSA_SHA_256\"}",
+  "receipt": {
+    "receipt_version": "1",
+    "session_id": "test-session-1",
+    "cloud_proven": {
+      "s3_deleted": true,
+      "cedar_revoked": true,
+      "deleted_at": 1797500123,
+      "shred_reason": "PRINTED",
+      "objects_deleted": 1
+    },
+    "edge_attested": {
+      "kiosk_id": "kiosk-test",
+      "kiosk_wipe_reported": true,
+      "key_pinned": true,
+      "buffer_pinned": false,
+      "wiped_bytes": 1024,
+      "attested_at": 1797500120
+    },
+    "kms_key_id": "arn:aws:kms:ap-south-1:000000000000:key/test-only-not-a-real-key",
+    "signing_algorithm": "ECDSA_SHA_256",
+    "signature_b64": "MEUCIQC26y2q5xWTWy0DMXdliPKGBmdgByXjY2MT7eNeQv3oewIgGBOdBBGL6PlCMmw79wGbfJ2a2bLfKpdsE73GvmZ95Mg="
+  }
+}

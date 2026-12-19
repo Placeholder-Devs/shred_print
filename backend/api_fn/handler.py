@@ -13,7 +13,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from api_fn import authz
+from api_fn import authz, receipts
 from api_fn.auth import extract_caller_id
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -21,6 +21,7 @@ _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _APPROVE_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/approve$")
 _DENY_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/deny$")
+_RECEIPT_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)/receipt$")
 
 _DDB_RESOURCE = None
 _DDB_CLIENT = None
@@ -638,6 +639,14 @@ def lambda_handler(event: Mapping[str, Any], _context: Any) -> Dict[str, Any]:
     body, parse_err = _parse_json_body(event)
     if parse_err is not None or body is None:
         return parse_err  # type: ignore[return-value]
+
+    if method == "GET":
+        if path == "/v1/receipts/public-key":
+            return receipts.handle_get_public_key()
+        receipt_match = _RECEIPT_PATH_RE.match(path)
+        if receipt_match:
+            session_id = (event.get("pathParameters") or {}).get("session_id") or receipt_match.group(1)
+            return receipts.handle_get_receipt(session_id, caller_id, _get_session_meta, _is_safe_segment)
 
     if method == "POST":
         if path == "/v1/presign/vault":
