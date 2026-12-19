@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText,
-    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin,
+    Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
 };
 
 use crate::gui::theme::{card_frame, primary_button, BAD, BAD_BG, CARD, INK, INK2, LINE, MAG, OK, PAPER};
@@ -201,17 +201,23 @@ pub fn show(
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    ui.label(
-                        RichText::new("Enter the customer's pickup code")
-                            .font(FontId::proportional(34.0))
-                            .strong()
-                            .color(INK),
+                    ui.add(
+                        Label::new(
+                            RichText::new("Enter the customer's pickup code")
+                                .font(FontId::proportional(34.0))
+                                .strong()
+                                .color(INK),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("It's on their phone under 'Show code to the shop'.")
-                            .font(FontId::proportional(17.0))
-                            .color(INK2),
+                    ui.add(
+                        Label::new(
+                            RichText::new("It's on their phone under 'Show code to the shop'.")
+                                .font(FontId::proportional(17.0))
+                                .color(INK2),
+                        )
+                        .wrap(),
                     );
 
                     ui.add_space(28.0);
@@ -366,6 +372,10 @@ pub fn show(
                         }
                     }
 
+                    if !busy && (row_resp.hovered() || te_output.response.hovered()) {
+                        ui.ctx().set_cursor_icon(CursorIcon::Text);
+                    }
+
                     if !busy && (state.needs_focus || row_resp.clicked() || te_output.response.clicked())
                     {
                         te_output.response.request_focus();
@@ -389,26 +399,39 @@ pub fn show(
                         None => false,
                     };
 
-                    if flash_active {
-                        Frame::new()
-                            .fill(BAD_BG)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if flash_active {
+                            Frame::new()
+                                .fill(BAD_BG)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Codes never use O, 0, I or 1.")
+                                            .font(FontId::proportional(15.0))
+                                            .strong()
+                                            .color(BAD),
+                                    );
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new("Codes never use O, 0, I or 1.")
+                                    .font(FontId::proportional(15.0))
+                                    .color(INK2),
+                            );
+                        }
+
+                        if !state.chars.is_empty() && state.chars.len() < CODE_LEN {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("Codes never use O, 0, I or 1.")
-                                        .font(FontId::proportional(15.0))
-                                        .strong()
-                                        .color(BAD),
+                                    RichText::new(format!("{}/{CODE_LEN}", state.chars.len()))
+                                        .font(FontId::monospace(14.0))
+                                        .color(INK2),
                                 );
                             });
-                    } else {
-                        ui.label(
-                            RichText::new("Codes never use O, 0, I or 1.")
-                                .font(FontId::proportional(15.0))
-                                .color(INK2),
-                        );
-                    }
+                        }
+                    });
 
                     ui.add_space(26.0);
 
@@ -422,14 +445,14 @@ pub fn show(
                         if btn.clicked() || (can_start && enter_pressed) {
                             action = CodeEntryAction::StartJob(state.full_code());
                         }
-                        ui.vertical(|ui| {
-                            ui.add_space(16.0);
-                            ui.label(
+                        ui.add(
+                            Label::new(
                                 RichText::new("Only 1 copy can ever be printed per code.")
                                     .font(FontId::proportional(14.0))
                                     .color(INK2),
-                            );
-                        });
+                            )
+                            .wrap(),
+                        );
                     });
                 });
             },
@@ -456,10 +479,22 @@ pub fn show(
                     ui.add_space(14.0);
 
                     if recent_jobs.is_empty() {
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
                             RichText::new("No jobs yet this session.")
                                 .font(FontId::proportional(16.0))
+                                .strong()
+                                .color(INK),
+                        );
+                        ui.add(
+                            Label::new(
+                                RichText::new(
+                                    "Printed, cancelled, and expired outcomes appear here. Pickup codes and document names are never stored.",
+                                )
+                                .font(FontId::proportional(14.0))
                                 .color(INK2),
+                            )
+                            .wrap(),
                         );
                     } else {
                         for (idx, job) in recent_jobs.iter().take(MAX_RECENT_JOBS).enumerate() {

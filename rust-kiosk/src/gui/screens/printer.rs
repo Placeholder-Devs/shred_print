@@ -4,7 +4,7 @@
 //! colour and duplex capabilities are never fabricated.
 
 use egui::{
-    vec2, Align, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextEdit, Ui,
+    vec2, Align, CornerRadius, FontId, Frame, Label, Margin, RichText, Stroke, TextEdit, Ui,
 };
 
 use crate::gui::errors::ErrorView;
@@ -100,23 +100,32 @@ fn error_banner(ui: &mut Ui, err: &ErrorView) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                RichText::new(&err.headline)
-                    .font(FontId::proportional(16.0))
-                    .strong()
-                    .color(title_color),
+            ui.add(
+                Label::new(
+                    RichText::new(&err.headline)
+                        .font(FontId::proportional(16.0))
+                        .strong()
+                        .color(title_color),
+                )
+                .wrap(),
             );
-            ui.label(
-                RichText::new(&err.instruction)
-                    .font(FontId::proportional(15.0))
-                    .color(INK),
+            ui.add(
+                Label::new(
+                    RichText::new(&err.instruction)
+                        .font(FontId::proportional(15.0))
+                        .color(INK),
+                )
+                .wrap(),
             );
             if !err.technical_detail.is_empty() {
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new(&err.technical_detail)
-                        .font(FontId::monospace(14.0))
-                        .color(INK2),
+                ui.add(
+                    Label::new(
+                        RichText::new(&err.technical_detail)
+                            .font(FontId::monospace(14.0))
+                            .color(INK2),
+                    )
+                    .wrap(),
                 );
             }
         });
@@ -157,19 +166,25 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    ui.label(
-                        RichText::new("Choose the shop printer")
-                            .font(FontId::proportional(34.0))
-                            .strong()
-                            .color(INK),
+                    ui.add(
+                        Label::new(
+                            RichText::new("Choose the shop printer")
+                                .font(FontId::proportional(34.0))
+                                .strong()
+                                .color(INK),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Network printers on port 631. Virtual PDF/XPS printers and this computer are blocked.",
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "Network printers on port 631. Virtual PDF/XPS printers and this computer are blocked.",
+                            )
+                            .font(FontId::proportional(17.0))
+                            .color(INK2),
                         )
-                        .font(FontId::proportional(17.0))
-                        .color(INK2),
+                        .wrap(),
                     );
 
                     ui.add_space(24.0);
@@ -218,24 +233,41 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                     let can_use = state.probed.is_some() && !state.probing;
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.y = 10.0;
 
-                        let probe_label = if state.probing {
-                            "Checking..."
-                        } else {
-                            "Check printer"
-                        };
-                        if secondary_button(ui, probe_label, None, can_probe).clicked() {
-                            action = PrinterSetupAction::Probe {
-                                uri: state.uri_input.trim().to_owned(),
-                            };
-                        }
-
-                        if primary_button(ui, "Use this printer", Some("Enter"), can_use).clicked() {
-                            if let Some(ref info) = state.probed {
-                                action = PrinterSetupAction::UsePrinter(info.clone());
+                        // Keep exactly one filled primary CTA matching what Enter does (Hick's Law).
+                        if state.probed.is_some() {
+                            if primary_button(ui, "Use this printer", Some("Enter"), can_use)
+                                .clicked()
+                            {
+                                if let Some(ref info) = state.probed {
+                                    action = PrinterSetupAction::UsePrinter(info.clone());
+                                }
                             }
+                            let probe_label = if state.probing {
+                                "Checking..."
+                            } else {
+                                "Check again"
+                            };
+                            if secondary_button(ui, probe_label, None, can_probe).clicked() {
+                                action = PrinterSetupAction::Probe {
+                                    uri: state.uri_input.trim().to_owned(),
+                                };
+                            }
+                        } else {
+                            let probe_label = if state.probing {
+                                "Checking..."
+                            } else {
+                                "Check printer"
+                            };
+                            if primary_button(ui, probe_label, Some("Enter"), can_probe).clicked() {
+                                action = PrinterSetupAction::Probe {
+                                    uri: state.uri_input.trim().to_owned(),
+                                };
+                            }
+                            let _ = secondary_button(ui, "Use this printer", None, false);
                         }
 
                         if state.can_cancel_back
@@ -278,21 +310,27 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                     ui.add_space(12.0);
 
                     if let Some(ref info) = state.probed {
-                        ui.label(
-                            RichText::new(&info.name)
-                                .font(FontId::proportional(24.0))
-                                .strong()
-                                .color(INK),
+                        ui.add(
+                            Label::new(
+                                RichText::new(&info.name)
+                                    .font(FontId::proportional(24.0))
+                                    .strong()
+                                    .color(INK),
+                            )
+                            .wrap(),
                         );
 
                         if let Some(ref model) = info.make_and_model {
                             let trimmed = model.trim();
                             if !trimmed.is_empty() && trimmed != info.name.trim() {
                                 ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(trimmed)
-                                        .font(FontId::proportional(15.0))
-                                        .color(INK2),
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(trimmed)
+                                            .font(FontId::proportional(15.0))
+                                            .color(INK2),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         }
@@ -315,10 +353,13 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                                 .color(INK2),
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&info.uri)
-                                .font(FontId::monospace(14.0))
-                                .color(INK),
+                        ui.add(
+                            Label::new(
+                                RichText::new(&info.uri)
+                                    .font(FontId::monospace(14.0))
+                                    .color(INK),
+                            )
+                            .wrap(),
                         );
 
                         ui.add_space(20.0);

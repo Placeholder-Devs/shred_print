@@ -8,7 +8,8 @@
 //!   formatted accidentally.
 
 use egui::{
-    vec2, Align, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextEdit, Ui,
+    vec2, Align, CornerRadius, CursorIcon, FontId, Frame, Label, Layout, Margin, RichText, Sense,
+    Stroke, TextEdit, Ui,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +29,7 @@ pub struct SignInState {
     pub busy: bool,
     pub error: Option<ErrorView>,
     pub request_focus_password: bool,
+    pub show_password: bool,
 }
 
 impl Default for SignInState {
@@ -49,12 +51,14 @@ impl SignInState {
             busy: false,
             error: None,
             request_focus_password,
+            show_password: false,
         }
     }
 
     /// Wipes the in-memory password buffer in place and empties the field.
     pub fn zeroize_password(&mut self) {
         self.password.zeroize();
+        self.show_password = false;
     }
 }
 
@@ -89,23 +93,32 @@ fn error_banner(ui: &mut Ui, err: &ErrorView) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                RichText::new(&err.headline)
-                    .font(FontId::proportional(16.0))
-                    .strong()
-                    .color(title_color),
+            ui.add(
+                Label::new(
+                    RichText::new(&err.headline)
+                        .font(FontId::proportional(16.0))
+                        .strong()
+                        .color(title_color),
+                )
+                .wrap(),
             );
-            ui.label(
-                RichText::new(&err.instruction)
-                    .font(FontId::proportional(15.0))
-                    .color(INK),
+            ui.add(
+                Label::new(
+                    RichText::new(&err.instruction)
+                        .font(FontId::proportional(15.0))
+                        .color(INK),
+                )
+                .wrap(),
             );
             if !err.technical_detail.is_empty() {
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new(&err.technical_detail)
-                        .font(FontId::monospace(14.0))
-                        .color(INK2),
+                ui.add(
+                    Label::new(
+                        RichText::new(&err.technical_detail)
+                            .font(FontId::monospace(14.0))
+                            .color(INK2),
+                    )
+                    .wrap(),
                 );
             }
         });
@@ -137,17 +150,23 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    ui.label(
-                        RichText::new("Sign in this kiosk")
-                            .font(FontId::proportional(34.0))
-                            .strong()
-                            .color(INK),
+                    ui.add(
+                        Label::new(
+                            RichText::new("Sign in this kiosk")
+                                .font(FontId::proportional(34.0))
+                                .strong()
+                                .color(INK),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Use the kiosk account, not your personal one.")
-                            .font(FontId::proportional(17.0))
-                            .color(INK2),
+                    ui.add(
+                        Label::new(
+                            RichText::new("Use the kiosk account, not your personal one.")
+                                .font(FontId::proportional(17.0))
+                                .color(INK2),
+                        )
+                        .wrap(),
                     );
 
                     ui.add_space(24.0);
@@ -178,18 +197,41 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
                     );
 
                     ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("Password")
-                            .font(FontId::proportional(15.0))
-                            .strong()
-                            .color(INK),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Password")
+                                .font(FontId::proportional(15.0))
+                                .strong()
+                                .color(INK),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let toggle_text = if state.show_password { "Hide" } else { "Show" };
+                            let toggle_resp = ui.add(
+                                Label::new(
+                                    RichText::new(toggle_text)
+                                        .font(FontId::proportional(14.0))
+                                        .color(INK2),
+                                )
+                                .sense(if state.busy {
+                                    Sense::hover()
+                                } else {
+                                    Sense::click()
+                                }),
+                            );
+                            if !state.busy && toggle_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if !state.busy && toggle_resp.clicked() {
+                                state.show_password = !state.show_password;
+                            }
+                        });
+                    });
                     ui.add_space(6.0);
 
                     let pass_resp = ui.add(
                         TextEdit::singleline(&mut *state.password)
                             .id(pass_id)
-                            .password(true)
+                            .password(!state.show_password)
                             .font(FontId::proportional(18.0))
                             .text_color(INK)
                             .hint_text("Enter password")
@@ -238,14 +280,14 @@ pub fn show(ui: &mut Ui, state: &mut SignInState) -> SignInAction {
                         if btn.clicked() {
                             submitted = true;
                         }
-                        ui.vertical(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(
+                        ui.add(
+                            Label::new(
                                 RichText::new("Kept in memory only.\nNever saved to this PC.")
                                     .font(FontId::proportional(14.0))
                                     .color(INK2),
-                            );
-                        });
+                            )
+                            .wrap(),
+                        );
                     });
 
                     if !submitted && !state.busy && enter_pressed {
