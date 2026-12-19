@@ -9,7 +9,7 @@ use egui::{
 
 use crate::gui::errors::ErrorView;
 use crate::gui::theme::{
-    card_frame, error_card_frame, kv_row, paint_left_accent_bar, primary_button,
+    card_frame, error_card_frame, paint_left_accent_bar, primary_button,
     secondary_button, tag_pill, BAD, CARD, INK, INK2, LINE, OK, OK_BG, PAPER, WARN, WARN_BG,
     WIPED_BG,
 };
@@ -353,8 +353,24 @@ pub fn show(ui: &mut Ui, state: &mut PrinterSetupState) -> PrinterSetupAction {
                         draw_divider(ui, inner_w);
                         ui.add_space(16.0);
 
+                        // Stacked like "Address": a long format list must wrap inside this card.
+                        // (A one-line key/value row cannot wrap and pushed the card over the
+                        // left one, hiding its Back button.)
                         let formats = format_supported_formats(&info.supported_formats);
-                        kv_row(ui, "Formats", &formats, INK);
+                        ui.label(
+                            RichText::new("Formats")
+                                .font(FontId::proportional(15.0))
+                                .color(INK2),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&formats)
+                                    .font(FontId::proportional(15.0))
+                                    .color(INK),
+                            )
+                            .wrap(),
+                        );
 
                         ui.add_space(12.0);
                         ui.label(
