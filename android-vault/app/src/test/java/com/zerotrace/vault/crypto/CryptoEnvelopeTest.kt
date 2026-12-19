@@ -85,8 +85,9 @@ class CryptoEnvelopeTest {
         assertEquals(sha256Hex, decryptedSha256)
 
         // Write .zt envelope and hex key to /tmp (outside git repo) for Block 3 Gate
-        val ztFile = File("/tmp/zt_m4_sample.zt")
-        val keyFile = File("/tmp/zt_m4_sample.key")
+        val tmp = System.getProperty("java.io.tmpdir")
+        val ztFile = File(tmp, "zt_m4_sample.zt")
+        val keyFile = File(tmp, "zt_m4_sample.key")
         ztFile.writeBytes(encrypted.envelope)
         keyFile.writeText(CryptoEnvelope.toHex(encrypted.key) + "\n", StandardCharsets.US_ASCII)
 

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
@@ -29,6 +30,18 @@
         android:textSize="14sp" />
 
     <TextView
+        android:id="@+id/textLocationStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="#E2E8F0"
+        android:padding="8dp"
+        android:text="Checking location..."
+        android:textColor="#0F172A"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <TextView
         android:id="@+id/textPrinterWarning"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -53,7 +66,11 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="12dp"
-            android:text="Deny" />
+            android:text="Deny"
+            android:textColor="#0F172A"
+            app:backgroundTint="#E2E8F0"
+            app:strokeColor="#475569"
+            app:strokeWidth="1dp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnApprovePrint"
