@@ -332,6 +332,14 @@ def test_amplify_hosted_portal_and_deploy_least_privilege() -> None:
             for role in pol["Properties"].get("Roles", []):
                 amplify_by_role.setdefault(role["Ref"], set()).update(a for a in acts if a.startswith("amplify:"))
     assert amplify_by_role[deploy_role] == {"amplify:CreateDeployment", "amplify:StartDeployment", "amplify:GetJob"}
+    amplify_resources = json.dumps([
+        st["Resource"]
+        for pol in _of_type(template, "AWS::IAM::Policy")
+        for st in pol["Properties"]["PolicyDocument"]["Statement"]
+        if any(a.startswith("amplify:") for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]]))
+    ])
+    # The deploy failed live without deployments/*: Amplify checks CreateDeployment there.
+    assert "/deployments/*" in amplify_resources and "/jobs/*" in amplify_resources
     others = {r: a for r, a in amplify_by_role.items() if r != deploy_role and a}
     assert not others, f"only the portal deploy function may touch Amplify: {others}"
 

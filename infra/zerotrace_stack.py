@@ -485,7 +485,12 @@ class ZeroTraceStack(cdk.Stack):
         deploy_fn.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["amplify:CreateDeployment", "amplify:StartDeployment", "amplify:GetJob"],
-                resources=[portal_branch.attr_arn, f"{portal_branch.attr_arn}/jobs/*"],
+                # Amplify checks CreateDeployment against .../deployments/*, GetJob against .../jobs/*.
+                resources=[
+                    portal_branch.attr_arn,
+                    f"{portal_branch.attr_arn}/deployments/*",
+                    f"{portal_branch.attr_arn}/jobs/*",
+                ],
             )
         )
 
