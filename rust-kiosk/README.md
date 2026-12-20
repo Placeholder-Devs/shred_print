@@ -20,7 +20,7 @@ This crate is **strictly decoupled from AWS SDKs** (`aws-sdk-*`, `rusoto`, etc.)
   - `new_zeroed` / `from_slice` fail if locking fails; `new_zeroed_best_effort` / `from_slice_best_effort` never fail and report the truth via `has_os_mlock()` (honest `key_pinned` / `buffer_pinned` telemetry).
   - `Drop` zeroizes the whole page range **before** unlocking and freeing.
 - `src/kwrap.rs` (`KioskKeypair`, `wrap_k_doc`, `wrap_k_doc_with`):
-  - KWRAP-v1 (see root README §1b): ephemeral X25519 secret generated straight into a locked buffer; `unwrap_k_doc_b64` derives `K_wrap` (HKDF-SHA256) and decrypts `K_doc` into locked buffers; `wipe_secret()` zeroes and verifies the secret.
+  - KWRAP-v1 (see docs/TECHNICAL_REFERENCE.md §1b): ephemeral X25519 secret generated straight into a locked buffer; `unwrap_k_doc_b64` derives `K_wrap` (HKDF-SHA256) and decrypts `K_doc` into locked buffers; `wipe_secret()` zeroes and verifies the secret.
   - Rejects low-order sender keys, wrong `session_id` (AAD), tampering, bad version/length.
 - `src/crypto.rs` (`decrypt_envelope`):
   - Enforces the frozen Day-1 binary envelope format: `12B nonce || ciphertext || 16B GCM tag` (`>= 28` bytes, empty AAD).
@@ -219,7 +219,7 @@ Exits `0` only if decryption succeeds, `--expect-sha256` (if supplied) matches, 
 cargo run -- gate --input /tmp/zt_gate.zt --session-id gate-session [--expect-sha256 <hex>]
 ```
 
-Prints `PK_KIOSK_B64=` and `KEY_PINNED=`, waits for one KWRAP-v1 `wrapped_key_b64` line on stdin, then reads the envelope, unwraps `K_doc`, decrypts, and prints `DECRYPTED_SHA256=`, `KDOC_PINNED=`, `BUFFER_PINNED=`, `WIPE_VERIFIED=0x00`. See the root README for the paired Android command.
+Prints `PK_KIOSK_B64=` and `KEY_PINNED=`, waits for one KWRAP-v1 `wrapped_key_b64` line on stdin, then reads the envelope, unwraps `K_doc`, decrypts, and prints `DECRYPTED_SHA256=`, `KDOC_PINNED=`, `BUFFER_PINNED=`, `WIPE_VERIFIED=0x00`. See the zero-knowledge gate in docs/TECHNICAL_REFERENCE.md for the paired Android command.
 
 ### Day-2 Live Kiosk CLI Commands (`login`, `probe-printer`, `kiosk`)
 

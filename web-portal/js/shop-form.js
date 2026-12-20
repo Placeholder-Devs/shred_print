@@ -1,5 +1,5 @@
 // Shop registration helpers with no DOM or network: input checks that match the
-// backend (README §3, POST /v1/kiosks/me) and the 200 m circle drawn on the map.
+// backend (docs/TECHNICAL_REFERENCE.md §3, POST /v1/kiosks/me) and the 200 m circle drawn on the map.
 //
 // Works in the browser (window.ShredShopForm) and in Node for the tests (module.exports).
 (function (root) {
@@ -67,7 +67,7 @@
     return Math.round(n * 1e7) / 1e7;
   }
 
-  // Cognito sign-up checks, matching the user pool's rules (README §8 / auth construct):
+  // Cognito sign-up checks, matching the user pool's rules (docs/TECHNICAL_REFERENCE.md §8 / auth construct):
   // usernames are not email addresses (email is a separate sign-in alias), and
   // passwords need 8+ characters with upper case, lower case and a digit.
   function validateSignUp(input) {

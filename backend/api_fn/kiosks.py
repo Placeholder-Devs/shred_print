@@ -1,4 +1,4 @@
-"""Shop self-registration for kiosks (README §3, §4c).
+"""Shop self-registration for kiosks (docs/TECHNICAL_REFERENCE.md §3, §4c).
 
 POST /v1/kiosks/me  {"shop_name", "address", "lat", "lng"}
 GET  /v1/kiosks/me  -> {"registered": bool, ...}

@@ -1,4 +1,4 @@
-"""Receipt routes for ApiFn (README §3, §7).
+"""Receipt routes for ApiFn (docs/TECHNICAL_REFERENCE.md §3, §7).
 
 - GET /v1/sessions/{session_id}/receipt : the owner's KMS-signed split receipt
 - GET /v1/receipts/public-key           : the receipt-signing public key, to verify it

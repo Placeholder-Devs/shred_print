@@ -238,7 +238,7 @@ def test_location_geofences_and_least_privilege() -> None:
     assert colls[0]["Properties"]["CollectionName"] == "TestZeroTraceStack-kiosks"
     assert colls[0]["DeletionPolicy"] == "Delete"
     assert "POST /v1/sessions/{session_id}/location" in _route_keys(template)
-    # On-device geofencing: the Android app calls this route (README §3). Without it
+    # On-device geofencing: the Android app calls this route (docs/TECHNICAL_REFERENCE.md §3). Without it
     # API Gateway answers 404 and the phone always shows "Location Unverified".
     assert "GET /v1/sessions/{session_id}/geofence" in _route_keys(template)
     # The per-kiosk lookup is not exposed: any signed-in account could read a shop's
