@@ -15,6 +15,8 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css">
   <link rel="stylesheet" href="css/styles.css">
+  <!-- Loaded early (not deferred) so the "motion" class is set before the first paint. -->
+  <script src="js/explainer.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -25,6 +27,7 @@
       <nav aria-label="Main">
         <ul class="nav">
           <li><a href="#/home" data-nav="home">How it works</a></li>
+          <li><a href="#/tech" data-nav="tech">Under the hood</a></li>
           <li><a href="#/receipts" data-nav="receipts">My receipts</a></li>
           <li><a href="#/shop" data-nav="shop">My shop</a></li>
           <li><a href="#/kiosk" data-nav="kiosk">Kiosk</a></li>
@@ -60,6 +63,8 @@
         <p class="lead">Shred Print lets you print a private document at any print shop without leaving a
           copy behind: not on the shop’s computer, not in the cloud. Afterwards you get a signed receipt
           that proves it was destroyed.</p>
+        <p class="hero__sub">No WhatsApp, no phone number, no file left on the counter PC. Just a one-time
+          pickup code.</p>
         <div id="home-signed-in" class="card" hidden>
           <h2>Welcome back, <span id="home-user"></span></h2>
           <div class="actions">
@@ -74,7 +79,28 @@
         </div>
         </div>
         <div class="hero__art">
-          <img class="hero__logo" src="logo.svg" width="132" height="132" alt="">
+          <!-- The logo, moving: a page goes into the shredder and comes out as strips. -->
+          <svg class="shredder" viewBox="0 0 120 200" width="150" height="250" role="img" aria-label="A page goes into a shredder and comes out as strips">
+            <defs>
+              <clipPath id="shred-clip-in"><rect x="0" y="0" width="120" height="96"/></clipPath>
+              <clipPath id="shred-clip-out"><rect x="0" y="118" width="120" height="82"/></clipPath>
+            </defs>
+            <g clip-path="url(#shred-clip-in)">
+              <g class="shredder__page">
+                <rect x="27" y="8" width="66" height="86" rx="3" fill="#ffffff" stroke="#141619" stroke-width="2"/>
+                <path d="M37 24h46M37 34h46M37 44h30M37 54h46M37 64h38M37 74h24" stroke="#8c8e93" stroke-width="3" stroke-linecap="round"/>
+              </g>
+            </g>
+            <rect x="10" y="70" width="100" height="48" rx="8.33" fill="#141619"/>
+            <rect class="shredder__slot" x="10" y="95.26" width="100" height="9" fill="#C8106E"/>
+            <g clip-path="url(#shred-clip-out)">
+              <rect class="shredder__strip" x="10" y="126" width="14" height="44" fill="#141619"/>
+              <rect class="shredder__strip" x="31.5" y="126" width="14" height="44" fill="#141619"/>
+              <rect class="shredder__strip" x="53" y="126" width="14" height="44" fill="#141619"/>
+              <rect class="shredder__strip" x="74.5" y="126" width="14" height="44" fill="#141619"/>
+              <rect class="shredder__strip" x="96" y="126" width="14" height="44" fill="#141619"/>
+            </g>
+          </svg>
           <ul class="chips" aria-label="In short">
             <li class="chip">Encrypted on your phone</li>
             <li class="chip">One copy only</li>
@@ -84,12 +110,129 @@
         </div>
       </section>
 
+      <!-- The journey of one print, as a loop: each stop lights up in turn. -->
+      <section class="flow" aria-labelledby="flow-title">
+        <h2 id="flow-title" class="visually-hidden">The journey of one print</h2>
+        <ol class="flow__track">
+          <li class="flow__stop">
+            <span class="flow__icon" aria-hidden="true"><svg viewBox="0 0 32 32"><rect x="9" y="3" width="14" height="26" rx="3"/><path d="M14 25h4"/><rect x="12.5" y="11" width="7" height="6" rx="1"/><path d="M13.5 11V9a2.5 2.5 0 0 1 5 0v2"/></svg></span>
+            <strong>Your phone</strong>
+            <span class="flow__what">locks the file with a new key</span>
+          </li>
+          <li class="flow__stop">
+            <span class="flow__carry" aria-hidden="true">scrambled file</span>
+            <span class="flow__icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 24h15a5 5 0 0 0 0-10 7 7 0 0 0-13.5-1.5A5.5 5.5 0 0 0 9 24z"/><path d="M13 18h7"/></svg></span>
+            <strong>AWS cloud</strong>
+            <span class="flow__what">holds only the scrambled copy</span>
+          </li>
+          <li class="flow__stop">
+            <span class="flow__carry" aria-hidden="true">sealed key</span>
+            <span class="flow__icon" aria-hidden="true"><svg viewBox="0 0 32 32"><rect x="4" y="5" width="24" height="16" rx="2"/><path d="M12 27h8M16 21v6"/><path d="M10 13h3M15 13h3M20 13h2"/></svg></span>
+            <strong>Shop kiosk</strong>
+            <span class="flow__what">opens it in locked memory</span>
+          </li>
+          <li class="flow__stop">
+            <span class="flow__carry" aria-hidden="true">1 copy</span>
+            <span class="flow__icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 11V4h14v7"/><rect x="4" y="11" width="24" height="11" rx="2"/><path d="M9 18h14v10H9z"/></svg></span>
+            <strong>Printer</strong>
+            <span class="flow__what">prints exactly once</span>
+          </li>
+          <li class="flow__stop flow__stop--end">
+            <span class="flow__carry" aria-hidden="true">wipe</span>
+            <span class="flow__icon flow__icon--zero" aria-hidden="true"><span>00</span></span>
+            <strong>Gone</strong>
+            <span class="flow__what">memory zeroed, cloud copy shredded</span>
+          </li>
+        </ol>
+      </section>
+
+      <ul class="stats" aria-label="Shred Print in numbers">
+        <li class="stat reveal"><span class="stat__num" data-count="1">1</span><span class="stat__label">print per code, enforced by a policy the shop can’t change</span></li>
+        <li class="stat reveal"><span class="stat__num"><span data-count="60">60</span>&nbsp;s</span><span class="stat__label">an unused code expires and its cloud copy is shredded</span></li>
+        <li class="stat reveal"><span class="stat__num" data-count="0">0</span><span class="stat__label">files of your document written to the shop’s disk</span></li>
+        <li class="stat reveal"><span class="stat__num"><span data-count="200">200</span>&nbsp;m</span><span class="stat__label">your phone checks you are this close to the shop</span></li>
+      </ul>
+
+      <!-- ============================================== The problem -->
+      <section class="problem" aria-labelledby="problem-title">
+        <p class="eyebrow">The problem</p>
+        <h2 id="problem-title" class="big-title">Printing a private paper today means handing it to a stranger.</h2>
+        <p class="lead problem__intro">Most people in India print at a neighbourhood xerox or print shop. The usual way:
+          WhatsApp the PDF to the shop’s number. The shopkeeper opens it on the counter computer, prints it,
+          and the file stays behind.</p>
+
+        <ol class="today" aria-label="How printing works today">
+          <li class="today__step reveal"><span class="today__num">1</span>You WhatsApp the PDF to the shop’s number</li>
+          <li class="today__step reveal"><span class="today__num">2</span>It opens full-screen on a monitor facing the queue</li>
+          <li class="today__step reveal"><span class="today__num">3</span>It prints, as many copies as anyone clicks</li>
+          <li class="today__step today__step--bad reveal"><span class="today__num">4</span>Copies stay in the chat, Downloads, the Recycle Bin and the print spooler</li>
+        </ol>
+
+        <h3 class="problem__sub">Six things that go wrong, and what Shred Print does instead</h3>
+        <div class="probs">
+          <article class="prob reveal">
+            <p class="prob__num">01</p>
+            <h4>Your phone number goes with every print</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>To print one ₹2 page over WhatsApp you give a stranger your phone number, your name and your profile photo.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p>You read out a one-time pickup code like <code>ZT PFTNZJ</code>. The shop never learns your number or your name.</p></div>
+          </article>
+          <article class="prob reveal">
+            <p class="prob__num">02</p>
+            <h4>Strangers read it over your shoulder</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>Bank statements, medical reports, salary slips and marksheets open full-screen on the counter monitor.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p><strong>Blind print:</strong> the kiosk never shows the document. The shopkeeper sees only the page count
+                and print settings, and the kiosk asks Windows to keep its window out of screenshots.</p></div>
+          </article>
+          <article class="prob reveal">
+            <p class="prob__num">03</p>
+            <h4>No proof it was deleted</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>Asking a busy shopkeeper to delete your file is awkward, and copies linger in Downloads, the Recycle Bin,
+                WhatsApp backups and print-spooler files.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p>The kiosk prints straight from memory and wipes it to zeros, the cloud copy is deleted, and you get a
+                receipt signed by AWS KMS that you can check.</p></div>
+          </article>
+          <article class="prob reveal">
+            <p class="prob__num">04</p>
+            <h4>ID copies get reused for fraud</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>Aadhaar, PAN, passport and bank PDFs left on shared PCs feed KYC forgery, fake loans and targeted scam calls.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p>The file is encrypted on your phone before it leaves, and the scrambled cloud copy is shredded right after
+                the print, or within about a minute if nobody prints it.</p>
+              <p class="prob__later">Planned: one-tap redaction and a “for this purpose only” stamp for ID copies.</p></div>
+          </article>
+          <article class="prob reveal">
+            <p class="prob__num">05</p>
+            <h4>Shopkeepers drown in files</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>Busy campus shops get gigabytes of strangers’ PDFs every week, clogging their phones and Downloads folders.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p>Type the code and print. There is no file to save, rename or clean up, ever.</p></div>
+          </article>
+          <article class="prob reveal">
+            <p class="prob__num">06</p>
+            <h4>Legal papers must print untouched</h4>
+            <div class="prob__today"><span class="tag tag--bad">Today</span>
+              <p>Forced watermarks or stamps on affidavits, contracts, visa forms or exam hall tickets can get them rejected.</p></div>
+            <div class="prob__fix"><span class="tag tag--ok">Shred Print</span>
+              <p>Clean print: your document prints exactly as you sent it. Nothing is added to the page.</p></div>
+          </article>
+        </div>
+      </section>
+
       <section class="walk" aria-labelledby="how-title">
-        <h2 id="how-title" class="section-title">How a print works</h2>
+        <p class="eyebrow">The solution</p>
+        <h2 id="how-title" class="big-title">How a print works</h2>
         <p class="walk__intro muted">Screens from one real test print on 20 December, using a made-up
           sample certificate. The phone is on the right of each pair, the shop’s kiosk on the left.</p>
 
-        <article class="walk__step">
+        <article class="walk__step reveal">
           <div class="walk__text">
             <p class="walk__num">1 · On your phone</p>
             <h3>Pick the file. It is locked before it leaves.</h3>
@@ -105,7 +248,7 @@
           </div>
         </article>
 
-        <article class="walk__step walk__step--flip">
+        <article class="walk__step walk__step--flip reveal">
           <div class="walk__text">
             <p class="walk__num">2 · At the shop</p>
             <h3>The shopkeeper types the code.</h3>
@@ -119,7 +262,7 @@
           </div>
         </article>
 
-        <article class="walk__step">
+        <article class="walk__step reveal">
           <div class="walk__text">
             <p class="walk__num">3 · You decide</p>
             <h3>Check the match code, then approve one print.</h3>
@@ -135,7 +278,7 @@
           </div>
         </article>
 
-        <article class="walk__step walk__step--flip">
+        <article class="walk__step walk__step--flip reveal">
           <div class="walk__text">
             <p class="walk__num">4 · Printing</p>
             <h3>One copy, straight from memory.</h3>
@@ -151,7 +294,7 @@
           </div>
         </article>
 
-        <article class="walk__step">
+        <article class="walk__step reveal">
           <div class="walk__text">
             <p class="walk__num">5 · Wiped</p>
             <h3>Every byte set back to zero.</h3>
@@ -167,7 +310,7 @@
           </div>
         </article>
 
-        <article class="walk__step walk__step--flip">
+        <article class="walk__step walk__step--flip reveal">
           <div class="walk__text">
             <p class="walk__num">6 · Afterwards</p>
             <h3>A receipt you can check.</h3>
@@ -182,14 +325,110 @@
         </article>
       </section>
 
+      <!-- ============================================== Who sees what -->
+      <section class="sees" aria-labelledby="sees-title">
+        <p class="eyebrow">Zero knowledge</p>
+        <h2 id="sees-title" class="big-title">Who can see your document?</h2>
+        <p class="lead">Nobody but you, the printer, and for a few seconds the kiosk’s locked memory.
+          Not the cloud. Not the shopkeeper.</p>
+        <div class="sees__scroll">
+          <table class="sees__table">
+            <caption class="visually-hidden">What the shop kiosk, the AWS cloud and your phone can each see</caption>
+            <thead>
+              <tr><th scope="col"><span class="visually-hidden">What</span></th><th scope="col">Shop kiosk</th><th scope="col">AWS cloud</th><th scope="col">Your phone</th></tr>
+            </thead>
+            <tbody>
+              <tr class="reveal">
+                <th scope="row">Your readable document</th>
+                <td><span class="cell cell--brief">Only in locked memory while printing, then zeros</span></td>
+                <td><span class="cell cell--safe">Never</span></td>
+                <td><span class="cell cell--yours">Yes, it’s yours</span></td>
+              </tr>
+              <tr class="reveal">
+                <th scope="row">The key that unlocks it</th>
+                <td><span class="cell cell--brief">Only in locked memory for one print, then zeros</span></td>
+                <td><span class="cell cell--safe">Never. It passes on a sealed copy it can’t open</span></td>
+                <td><span class="cell cell--yours">Until you approve, then wiped</span></td>
+              </tr>
+              <tr class="reveal">
+                <th scope="row">The scrambled (encrypted) file</th>
+                <td><span class="cell cell--brief">Downloaded once, for this print</span></td>
+                <td><span class="cell cell--brief">About a minute at most, then shredded</span></td>
+                <td><span class="cell cell--yours">Made here</span></td>
+              </tr>
+              <tr class="reveal">
+                <th scope="row">Your phone number and name</th>
+                <td><span class="cell cell--safe">Never</span></td>
+                <td><span class="cell cell--brief">Your sign-in email only</span></td>
+                <td><span class="cell cell--yours">Yes</span></td>
+              </tr>
+              <tr class="reveal">
+                <th scope="row">Number of copies</th>
+                <td><span class="cell cell--safe">Exactly one, locked</span></td>
+                <td><span class="cell cell--safe">Allows one, then the code is dead</span></td>
+                <td><span class="cell cell--yours">You approve one</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small">How the key stays sealed, step by step: <a href="#/tech">Under the hood</a>.</p>
+      </section>
+
+      <!-- ============================================== Honest limits (short) -->
+      <section class="limits" aria-labelledby="limits-title">
+        <p class="eyebrow">Honest limits</p>
+        <h2 id="limits-title" class="big-title">What software can’t stop, and what we do about it</h2>
+        <p class="lead">We won’t pretend. Some risks are physical or social, not technical. Here is where the
+          line is today.</p>
+        <div class="limit-grid">
+          <article class="limit reveal">
+            <h3>Paper can be photographed</h3>
+            <p>Once ink is on paper, a dishonest shopkeeper could photograph or scan it. No app can stop a camera.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> The digital copy is gone and only one page is printed.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> An opt-in faint “for this purpose only” stamp, so a photo of an ID copy is useless as a master.</p>
+          </article>
+          <article class="limit reveal">
+            <h3>Some printers keep copies</h3>
+            <p>Big office copiers have hard drives that can keep jobs, and cheap USB printers need drivers that write spool files.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> The kiosk checks the printer type and shows it on your phone <em>before</em> you approve, with a warning.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> A small Raspberry Pi bridge that lets cheap USB printers print without a driver.</p>
+          </article>
+          <article class="limit reveal">
+            <h3>Not every shop will install an app</h3>
+            <p>A roadside shop won’t switch to new software overnight.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> One free Windows kiosk app: sign in, pick the printer, type codes. It also saves the shop from file clutter.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> Lighter options for shops without the kiosk: a one-time print link and a browser mode, each with fewer protections.</p>
+          </article>
+        </div>
+        <p class="muted small">The full list, with what is built and what is planned: <a href="#/tech">Under the hood</a>.</p>
+      </section>
+
+      <!-- ============================================== Paths -->
+      <section class="paths" aria-labelledby="paths-title">
+        <h2 id="paths-title" class="big-title">Where do you fit?</h2>
+        <div class="path-grid">
+          <article class="path reveal">
+            <p class="eyebrow">Customers</p>
+            <h3>Print something private</h3>
+            <p>Get the Android app, make an account, and print at any shop running the kiosk.</p>
+            <a class="btn btn--primary" href="#/app">Get the phone app</a>
+          </article>
+          <article class="path reveal">
+            <p class="eyebrow">Print shops</p>
+            <h3>Run a kiosk</h3>
+            <p>Register your shop on the map, then download the Windows kiosk and sign in with the same account.</p>
+            <a class="btn btn--primary" href="#/kiosk">Get the kiosk</a>
+          </article>
+          <article class="path reveal">
+            <p class="eyebrow">Developers and judges</p>
+            <h3>See how it’s built</h3>
+            <p>The architecture, the crypto, every problem we solve, and the open-source code.</p>
+            <a class="btn btn--primary" href="#/tech">Under the hood</a>
+          </article>
+        </div>
+      </section>
+
       <div class="two-col">
-        <section class="card" aria-labelledby="never-title">
-          <h2 id="never-title">What the cloud never sees</h2>
-          <ul class="checklist">
-            <li>Your document in readable form.</li>
-            <li>The key that unlocks it.</li>
-          </ul>
-        </section>
         <section class="card" aria-labelledby="site-title">
           <h2 id="site-title">About this website</h2>
           <p class="muted">This site never uploads, downloads or prints documents. It shows deletion
@@ -197,6 +436,402 @@
             Printing only happens on the Shred Print kiosk.</p>
         </section>
       </div>
+    </section>
+
+    <!-- ============================================================ Under the hood -->
+    <section id="view-tech" class="view" data-view="tech" hidden>
+      <p class="eyebrow">For developers and judges</p>
+      <h1 tabindex="-1">Under the hood</h1>
+      <p class="lead">Shred Print is three programs and one rule: the phone encrypts, the kiosk prints from
+        locked memory, AWS coordinates, and <strong>AWS never sees a readable document or key</strong>.
+        Here is every step, every problem we solve, and where to find it in the code.</p>
+
+      <ul class="chips tech__chips" aria-label="Built with">
+        <li class="chip">Android · Kotlin</li>
+        <li class="chip">Kiosk · Rust (egui, Windows)</li>
+        <li class="chip">AWS CDK · Python</li>
+        <li class="chip">Cedar · Verified Permissions</li>
+        <li class="chip">Region ap-south-1</li>
+      </ul>
+
+      <!-- ============================================== Architecture, step by step -->
+      <section class="arch" id="arch" aria-labelledby="arch-title">
+        <h2 id="arch-title" class="big-title">One print, step by step</h2>
+        <p class="muted">Press play, or step through. The highlighted arrows are what moves in that step.</p>
+
+        <div class="arch__stage">
+          <svg class="arch__svg" viewBox="0 0 960 420" role="img" aria-labelledby="arch-svg-title">
+            <title id="arch-svg-title">Architecture: phone app, AWS services in ap-south-1, shop kiosk and printer</title>
+            <defs>
+              <marker id="arch-head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b9b5a8"/></marker>
+              <marker id="arch-head-on" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#C8106E"/></marker>
+            </defs>
+
+            <rect class="arch__region" x="225" y="8" width="510" height="404" rx="12"/>
+            <text class="arch__region-label" x="245" y="32">AWS · ap-south-1 (Mumbai)</text>
+            <text class="arch__region-note" x="715" y="32" text-anchor="end">sees ciphertext and sealed keys only</text>
+
+            <g class="arch__arrows">
+              <path class="arch__arrow" data-arrow="up1" d="M170 182 L246 182" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="up2" d="M170 232 C212 232 208 315 246 315" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="pair" d="M880 140 C870 70 790 62 714 64" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="tophone" d="M250 75 C196 75 160 100 140 136" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="key1" d="M112 140 C130 92 196 90 246 90" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="key2" d="M714 90 C770 90 800 110 826 136" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="pick" d="M790 238 C730 262 520 262 452 224" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="policy" d="M450 195 L506 195" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="dl" d="M400 345 C430 380 790 380 846 254" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="print" d="M865 250 L865 296" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="attest" d="M910 140 C905 36 790 40 714 52" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="shred" d="M510 315 L454 315" marker-end="url(#arch-head)"/>
+              <path class="arch__arrow" data-arrow="receipt" d="M560 345 C540 402 110 402 90 254" marker-end="url(#arch-head)"/>
+            </g>
+
+            <g class="arch__node" data-node="phone">
+              <rect x="20" y="140" width="150" height="110" rx="10"/>
+              <text class="arch__name" x="95" y="184" text-anchor="middle">Phone app</text>
+              <text class="arch__sub" x="95" y="206" text-anchor="middle">Android · Kotlin</text>
+              <text class="arch__sub" x="95" y="226" text-anchor="middle">encrypts locally</text>
+            </g>
+            <g class="arch__node" data-node="ws">
+              <rect x="250" y="45" width="460" height="60" rx="8"/>
+              <text class="arch__name" x="480" y="71" text-anchor="middle">WebSocket relay</text>
+              <text class="arch__sub" x="480" y="92" text-anchor="middle">pairs phone and kiosk · passes on only the sealed key</text>
+            </g>
+            <g class="arch__node" data-node="api">
+              <rect x="250" y="165" width="200" height="60" rx="8"/>
+              <text class="arch__name" x="350" y="191" text-anchor="middle">HTTP API + Lambda</text>
+              <text class="arch__sub" x="350" y="212" text-anchor="middle">sessions · presigned URLs</text>
+            </g>
+            <g class="arch__node" data-node="avp">
+              <rect x="510" y="165" width="200" height="60" rx="8"/>
+              <text class="arch__name" x="610" y="191" text-anchor="middle">Cedar policy (AVP)</text>
+              <text class="arch__sub" x="610" y="212" text-anchor="middle">1 print · approved · in time</text>
+            </g>
+            <g class="arch__node" data-node="s3">
+              <rect x="250" y="285" width="200" height="60" rx="8"/>
+              <text class="arch__name" x="350" y="311" text-anchor="middle">S3 ephemeral/</text>
+              <text class="arch__sub" x="350" y="332" text-anchor="middle">ciphertext only</text>
+            </g>
+            <g class="arch__node" data-node="shr">
+              <rect x="510" y="285" width="200" height="60" rx="8"/>
+              <text class="arch__name" x="610" y="311" text-anchor="middle">Step Functions shredder</text>
+              <text class="arch__sub" x="610" y="332" text-anchor="middle">deletes · KMS signs receipt</text>
+            </g>
+            <g class="arch__node" data-node="kiosk">
+              <rect x="790" y="140" width="150" height="110" rx="10"/>
+              <text class="arch__name" x="865" y="184" text-anchor="middle">Shop kiosk</text>
+              <text class="arch__sub" x="865" y="206" text-anchor="middle">Rust · Windows</text>
+              <text class="arch__sub" x="865" y="226" text-anchor="middle">locked memory</text>
+            </g>
+            <g class="arch__node" data-node="printer">
+              <rect x="790" y="300" width="150" height="70" rx="8"/>
+              <text class="arch__name" x="865" y="330" text-anchor="middle">Printer</text>
+              <text class="arch__sub" x="865" y="351" text-anchor="middle">IPP · port 631</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="arch__controls" hidden>
+          <button class="btn btn--ghost btn--small" type="button" data-arch="prev">Back</button>
+          <button class="btn btn--primary btn--small" type="button" data-arch="play">Play</button>
+          <button class="btn btn--ghost btn--small" type="button" data-arch="next">Next</button>
+          <span class="arch__dots"></span>
+        </div>
+
+        <ol class="arch__steps" aria-live="polite">
+          <li data-nodes="phone api s3" data-arrows="up1 up2">
+            <h3>Encrypt and upload</h3>
+            <p>The phone makes a fresh AES-256-GCM key, <code>K_doc</code>, encrypts the file, and uploads only the
+              ciphertext to S3 through a presigned URL. Documents never pass through Lambda or API Gateway. You get a
+              pickup code like <code>ZT PFTNZJ</code>.</p>
+            <p class="arch__code">crypto/CryptoEnvelope.kt · backend/api_fn/handler.py</p>
+          </li>
+          <li data-nodes="kiosk ws" data-arrows="pair">
+            <h3>Pair</h3>
+            <p>The shopkeeper types the code. The kiosk pairs over the WebSocket, makes a one-time X25519 key pair in
+              locked memory, and sends only the public half, <code>pk_kiosk</code>, plus its printer tier.</p>
+            <p class="arch__code">rust-kiosk/src/kwrap.rs · rust-kiosk/src/ipp.rs</p>
+          </li>
+          <li data-nodes="ws phone" data-arrows="tophone">
+            <h3>You decide</h3>
+            <p>Your phone shows <strong>Approve 1 Print</strong> with the printer tier, whether you are at the shop
+              (checked on the phone against the shop’s 200 m geofence), and a 6-character match code that both devices compute from
+              <code>pk_kiosk</code>. If anyone swapped the kiosk’s key on the way, the codes would not match.</p>
+            <p class="arch__code">docs/sas_test_vector.json · net/LocationApiClient.kt</p>
+          </li>
+          <li data-nodes="phone ws kiosk" data-arrows="key1 key2">
+            <h3>Seal the key</h3>
+            <p>On Approve, the phone wraps <code>K_doc</code> to <code>pk_kiosk</code> (KWRAP-v1: X25519, then
+              HKDF-SHA256, then AES-256-GCM; a 93-byte blob). The relay passes it on but cannot open it. The phone then
+              wipes its copy of the key.</p>
+            <p class="arch__code">crypto/KeyWrap.kt · rust-kiosk/src/kwrap.rs · docs/kwrap_test_vector.json</p>
+          </li>
+          <li data-nodes="kiosk api avp s3" data-arrows="pick policy dl">
+            <h3>Policy check, then download</h3>
+            <p>The kiosk asks for the file. First, Amazon Verified Permissions checks the Cedar policy: one print,
+              owner approved, not expired, not locked out. If the check can’t run, the answer is no. Then a one-time
+              presigned URL lets the kiosk download the ciphertext.</p>
+            <p class="arch__code">policies/pickup_policy.cedar · backend/api_fn/authz.py</p>
+          </li>
+          <li data-nodes="kiosk printer" data-arrows="print">
+            <h3>Print from memory</h3>
+            <p>The kiosk unwraps the key and decrypts in memory pinned with <code>VirtualLock</code>, then streams one
+              copy (<code>copies=1</code>) straight to the printer over IPP on port 631, using TLS when the printer offers
+              it. No temp file, no OS print spooler, nothing on screen.</p>
+            <p class="arch__code">rust-kiosk/src/locked_mem.rs · rust-kiosk/src/ipp.rs</p>
+          </li>
+          <li data-nodes="kiosk ws phone" data-arrows="attest tophone">
+            <h3>Wipe and report</h3>
+            <p>The kiosk overwrites the key and document buffers with <code>0x00</code> using volatile writes the
+              compiler can’t remove, reads them back, and sends a wipe report with its real
+              <code>key_pinned</code> and <code>buffer_pinned</code> values.</p>
+            <p class="arch__code">rust-kiosk/src/wipe.rs · rust-kiosk/src/wipe_panel.rs</p>
+          </li>
+          <li data-nodes="shr s3 phone" data-arrows="shred receipt">
+            <h3>Shred and sign</h3>
+            <p>A Step Functions timer has been waiting since step 1. On print, deny or timeout it runs the shredder:
+              the S3 copy is deleted and AWS KMS signs a receipt that keeps <code>cloud_proven</code> apart from
+              <code>edge_attested</code>. Failed deletes land in a dead-letter queue, and an hourly sweep catches
+              anything left over.</p>
+            <p class="arch__code">infra/zerotrace_stack.py · backend/shredder_fn/</p>
+          </li>
+        </ol>
+      </section>
+
+      <!-- ============================================== Naive vs Shred Print -->
+      <section class="naive" aria-labelledby="naive-title">
+        <p class="eyebrow">Problems 07 to 15</p>
+        <h2 id="naive-title" class="big-title">Why a simple “secure print” app isn’t enough</h2>
+        <p class="lead">“Upload the PDF to the cloud and print it in Chrome” sounds private. It isn’t. Open each
+          item to see why it fails and what we built instead.</p>
+
+        <div class="naive__list">
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">07</span><span class="naive__title">“Just trust our server”</span><span class="naive__short">Moves the risk from the shopkeeper to the app maker</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> a cloud vault of everyone’s documents shifts trust from the shopkeeper
+                to the developer, and makes a juicy target.</p>
+              <p><strong>What we built:</strong> there is no document storage in the cloud. Your files stay in your
+                phone’s own storage. AWS holds only an encrypted copy for about a minute, and cannot read it. The whole
+                backend is open-source AWS CDK, so a college can deploy its own copy.</p>
+              <p class="arch__code">infra/zerotrace_stack.py (the optional cloud backup route is switched off by default)</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">08</span><span class="naive__title">The relay sees the key</span><span class="naive__short">If the server passes the raw key, the server can decrypt</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> if S3 holds the ciphertext and the WebSocket carries the raw AES key, then
+                AWS, or anyone who breaks into the AWS account, has both halves.</p>
+              <p><strong>What we built:</strong> the kiosk makes a one-time X25519 key pair in locked memory and sends only
+                the public key. The phone seals <code>K_doc</code> to it (KWRAP-v1). A match code on both screens catches a
+                swapped key. AWS never holds a key that opens anything.</p>
+              <p class="arch__code">crypto/KeyWrap.kt · rust-kiosk/src/kwrap.rs · byte-exact test vectors in docs/</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">09</span><span class="naive__title">Browser printing leaks</span><span class="naive__short">Chrome caches it, shows it, spools it, offers “Save as PDF”</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> opening a link and calling <code>window.print()</code> caches the PDF,
+                puts it on screen, writes spool files to disk, and lets the operator pick “Save as PDF”.</p>
+              <p><strong>What we built:</strong> a native Rust kiosk. It asks the printer what it is
+                (<code>Get-Printer-Attributes</code> on port 631), streams PDF or PWG raster from RAM, and refuses virtual
+                printers: Print to PDF, XPS, OneNote, fax, file printers and this computer itself. This website has no print
+                button on purpose.</p>
+              <p class="arch__code">rust-kiosk/src/ipp.rs · rust-kiosk/src/printer.rs</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">10</span><span class="naive__title">Swap files and vanishing wipes</span><span class="naive__short">RAM gets paged to disk; plain fill(0) gets optimised away</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> the OS can page secrets to <code>pagefile.sys</code>, and a plain
+                <code>buffer.fill(0)</code> before freeing is often deleted by the compiler as “useless”.</p>
+              <p><strong>What we built:</strong> the private key, the unwrapped <code>K_doc</code> and the document buffer
+                are pinned with <code>VirtualLock</code> (growing the working set and retrying if needed), then wiped with
+                <code>zeroize</code>, which uses volatile writes and a compiler fence. The kiosk shows the zeroed bytes.</p>
+              <div class="hexwipe" aria-hidden="true"></div>
+              <p class="arch__code">rust-kiosk/src/locked_mem.rs · rust-kiosk/src/wipe.rs</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">11</span><span class="naive__title">Replays and extra copies</span><span class="naive__short">Re-enter the code, or print five after you leave</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> if “one print” is only an <code>if</code> in app code, a bug or a
+                tweaked client can print again.</p>
+              <p><strong>What we built:</strong> a Cedar policy in Amazon Verified Permissions, outside our app code:
+                <code>max_prints == 1</code>, <code>print_count &lt; 1</code>, <code>owner_approved</code>, attempts under
+                the limit, and not expired. It fails closed. A used code gets <code>410 Gone</code>, and the kiosk always
+                sends <code>copies=1</code>.</p>
+              <p class="arch__code">policies/pickup_policy.cedar · policies/tests/</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">12</span><span class="naive__title">Orphaned cloud files</span><span class="naive__short">Phone dies mid-way, file sits in the cloud forever</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> if deletion depends on the phone, a dead battery or lost signal means
+                the file is never deleted.</p>
+              <p><strong>What we built:</strong> the cloud deletes on its own. A Step Functions timer
+                (<code>waitForTaskToken</code>, 60 seconds by default) runs the shredder on print, deny or timeout. Failed
+                deletes go to SQS dead-letter queues, and an hourly EventBridge sweep removes anything left.</p>
+              <p class="arch__code">infra/zerotrace_stack.py · backend/shredder_fn/</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">13</span><span class="naive__title">Receipts that claim too much</span><span class="naive__short">The cloud can’t prove what a shop PC did with its RAM</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> a receipt that says “RAM wiped: true” is dishonest. The cloud has no way
+                to check what an untrusted shop computer did.</p>
+              <p><strong>What we built:</strong> AWS KMS signs a receipt with two separate parts.
+                <code>cloud_proven</code>: what AWS knows itself (S3 copy deleted, timestamps). <code>edge_attested</code>:
+                what the kiosk reported, including its real <code>key_pinned</code> and <code>buffer_pinned</code> flags.
+                Check any receipt’s signature in your browser under <a href="#/receipts">My receipts</a>.</p>
+              <p class="arch__code">backend/shredder_fn/receipt.py · web-portal/js/verify.js · docs/receipt_test_vector.json</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">14</span><span class="naive__title">Codes redeemed from across town</span><span class="naive__short">And IP geolocation in India drifts 10 to 300 km</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> a leaked code could be tried anywhere, and locating a shop PC by its IP
+                address is wrong by tens of kilometres.</p>
+              <p><strong>What we built:</strong> each shop pins its location once on this site, and it is stored as a
+                200 m geofence in Amazon Location Service. Your phone downloads the shop’s geofence and compares it with
+                its own GPS <em>on the phone</em>, so your position is never sent to AWS. Before you approve, it tells you
+                whether you are at the shop, too far away, or the shop is unverified.</p>
+              <p><strong>Honest note:</strong> this warns you, it doesn’t block the print, and a shop’s pin is
+                self-reported for now.</p>
+              <p class="arch__code">backend/api_fn/location.py · net/LocationApiClient.kt · web-portal/js/shop.js</p>
+            </div>
+          </details>
+          <details class="naive__item reveal">
+            <summary><span class="naive__num">15</span><span class="naive__title">USB, shop Wi-Fi and P2P</span><span class="naive__short">MTP exposure, sketchy LANs, carrier NAT breaking WebRTC</span></summary>
+            <div class="naive__body">
+              <p><strong>Why it fails:</strong> a USB cable exposes your phone’s storage, shop Wi-Fi puts you on their
+                network, and phone-to-PC P2P often fails behind mobile carrier NAT.</p>
+              <p><strong>What we built:</strong> an encrypted S3 “dead drop” in Mumbai (<code>ap-south-1</code>). Your phone
+                uploads over its own mobile data, even before you reach the counter. No cable, no shop Wi-Fi, no relay
+                server for files.</p>
+              <p class="arch__code">backend/api_fn/handler.py (presigned URLs)</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ============================================== Crypto formats -->
+      <section class="formats" aria-labelledby="formats-title">
+        <p class="eyebrow">Frozen formats</p>
+        <h2 id="formats-title" class="big-title">The bytes, exactly</h2>
+        <p class="muted">Rust, Kotlin and Python produce these byte for byte. Shared test vectors in
+          <code>docs/</code> keep all three honest.</p>
+
+        <div class="card bytes reveal">
+          <h3>Document envelope</h3>
+          <div class="bytes__bar" role="img" aria-label="12-byte nonce, then the ciphertext, then a 16-byte tag">
+            <span class="bytes__seg bytes__seg--nonce">nonce · 12 B</span>
+            <span class="bytes__seg bytes__seg--ct bytes__seg--grow">ciphertext · same length as the file</span>
+            <span class="bytes__seg bytes__seg--tag">tag · 16 B</span>
+          </div>
+          <p class="muted small">AES-256-GCM with a fresh 32-byte key and 12-byte nonce for every print.</p>
+        </div>
+
+        <div class="card bytes reveal">
+          <h3>KWRAP-v1 sealed key · 93 bytes</h3>
+          <div class="bytes__bar" role="img" aria-label="1-byte version, 32-byte sender public key, 12-byte nonce, 32-byte encrypted key, 16-byte tag">
+            <span class="bytes__seg bytes__seg--ver">v1</span>
+            <span class="bytes__seg bytes__seg--epk">sender key · 32 B</span>
+            <span class="bytes__seg bytes__seg--nonce">nonce · 12 B</span>
+            <span class="bytes__seg bytes__seg--ct">K_doc sealed · 32 B</span>
+            <span class="bytes__seg bytes__seg--tag">tag · 16 B</span>
+          </div>
+          <p class="muted small">X25519 with the kiosk’s one-time key, then HKDF-SHA256 (info
+            <code>flashpaper/kwrap/v1</code>), then AES-256-GCM.</p>
+        </div>
+      </section>
+
+      <!-- ============================================== Honest boundaries 16-18 -->
+      <section class="limits" aria-labelledby="bounds-title">
+        <p class="eyebrow">Problems 16 to 18</p>
+        <h2 id="bounds-title" class="big-title">Honest boundaries</h2>
+        <p class="lead">Software can’t beat physics, and can’t make every roadside shop install an app overnight.
+          We handle these openly instead of pretending they don’t exist.</p>
+        <div class="limit-grid">
+          <article class="limit reveal">
+            <p class="naive__num">16</p>
+            <h3>The analog hole</h3>
+            <p>Once ink is on paper, a phone camera or the scanner glass can copy it before it is handed over.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> Only one copy prints, and no digital copy is left to leak later.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> An opt-in faint diagonal stamp (“for [purpose] only · date · shop”),
+              added on the phone before encryption, so a photo of a KYC copy is useless as a clean master. Off by
+              default, so legal papers stay untouched.</p>
+          </article>
+          <article class="limit reveal">
+            <p class="naive__num">17</p>
+            <h3>Copier hard drives and USB printers</h3>
+            <p>Office copiers (MFPs) can keep jobs on an internal disk for “reprint”, and cheap USB printers need
+              drivers that write spool files.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> The kiosk probes the printer and sorts it into
+              <em>Direct RAM-only IPP</em>, <em>Driver-spooler mode</em> or <em>Commercial copier / MFP</em>. Your phone
+              shows the tier, with a warning, before you release the key, so you can cancel.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> A Raspberry Pi Zero 2 W bridge that turns a
+              USB printer into a direct IPP printer.</p>
+          </article>
+          <article class="limit reveal">
+            <p class="naive__num">18</p>
+            <h3>Getting shops on board</h3>
+            <p>Asking every street shop to switch on day one would stall adoption.</p>
+            <p class="limit__now"><span class="tag tag--ok">Today</span> The full-strength option: the native kiosk
+              (locked memory, direct IPP, blind print). It also saves shops from file clutter.</p>
+            <p class="limit__later"><span class="tag tag--plan">Planned</span> A ladder for smaller shops: a one-time
+              print link to send instead of the raw PDF, then a no-install browser mode. Both are weaker: browser
+              printing goes through the OS spooler.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- ============================================== Built vs planned -->
+      <section class="status" aria-labelledby="status-title">
+        <p class="eyebrow">No overclaiming</p>
+        <h2 id="status-title" class="big-title">What’s built, what’s planned</h2>
+        <div class="sees__scroll">
+          <table class="status__table">
+            <caption class="visually-hidden">Each feature and whether it is built or planned</caption>
+            <thead><tr><th scope="col">Feature</th><th scope="col">Status</th><th scope="col">Where</th></tr></thead>
+            <tbody>
+              <tr><td>Encryption on the phone (AES-256-GCM, new key every print)</td><td><span class="tag tag--ok">Built</span></td><td><code>android-vault/</code></td></tr>
+              <tr><td>Key sealed to a one-time kiosk key (KWRAP-v1) and match code</td><td><span class="tag tag--ok">Built</span></td><td><code>android-vault/</code>, <code>rust-kiosk/</code></td></tr>
+              <tr><td>Single-use Cedar policy that fails closed</td><td><span class="tag tag--ok">Built</span></td><td><code>policies/</code></td></tr>
+              <tr><td>Auto-shred on print, deny or timeout, with DLQs and an hourly sweep</td><td><span class="tag tag--ok">Built</span></td><td><code>infra/</code>, <code>backend/shredder_fn/</code></td></tr>
+              <tr><td>KMS-signed receipt, split into proven and attested</td><td><span class="tag tag--ok">Built</span></td><td><code>backend/shredder_fn/</code></td></tr>
+              <tr><td>Kiosk: pinned memory, volatile wipe, honest pinned flags</td><td><span class="tag tag--ok">Built</span></td><td><code>rust-kiosk/</code></td></tr>
+              <tr><td>Kiosk: direct IPP, virtual printers blocked, one copy</td><td><span class="tag tag--ok">Built</span></td><td><code>rust-kiosk/</code></td></tr>
+              <tr><td>Blind print; kiosk and phone screens kept out of screenshots</td><td><span class="tag tag--ok">Built</span></td><td><code>rust-kiosk/</code>, <code>android-vault/</code></td></tr>
+              <tr><td>Printer tier shown before you approve</td><td><span class="tag tag--ok">Built</span></td><td><code>rust-kiosk/</code>, <code>android-vault/</code></td></tr>
+              <tr><td>Shop location check (Amazon Location, 200 m)</td><td><span class="tag tag--ok">Built</span></td><td><code>infra/</code>, <code>web-portal/</code></td></tr>
+              <tr><td>Checking that a shop’s registered location is real</td><td><span class="tag tag--plan">Planned</span></td><td>self-reported today</td></tr>
+              <tr><td>“For this purpose only” stamp for ID copies</td><td><span class="tag tag--plan">Planned</span></td><td>—</td></tr>
+              <tr><td>One-tap redaction before printing</td><td><span class="tag tag--plan">Planned</span></td><td>—</td></tr>
+              <tr><td>One-time print link and browser mode for small shops</td><td><span class="tag tag--plan">Planned</span></td><td>—</td></tr>
+              <tr><td>Raspberry Pi USB-to-IPP bridge</td><td><span class="tag tag--plan">Planned</span></td><td>—</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============================================== Run it yourself -->
+      <section class="card devs" aria-labelledby="devs-title">
+        <h2 id="devs-title">Run it yourself</h2>
+        <p>Everything is open source: <a href="https://github.com/Placeholder-Devs/shred_print" rel="noopener">github.com/Placeholder-Devs/shred_print</a>.
+          Every pull request runs all four test suites in CI.</p>
+<pre class="code"><code># Python backend, CDK and Cedar policy
+pytest -q backend/api_fn/tests backend/ws_router_fn/tests infra/tests policies/tests
+# Rust kiosk
+cd rust-kiosk &amp;&amp; cargo test
+# Android app (Java 17)
+cd android-vault &amp;&amp; ./gradlew test
+# This website
+node --test "web-portal/tests/*.test.cjs"
+# Your own copy of the backend in ap-south-1
+cd infra &amp;&amp; cdk deploy -c stage=&lt;your-name&gt;</code></pre>
+      </section>
     </section>
 
     <!-- ============================================================ Sign in -->

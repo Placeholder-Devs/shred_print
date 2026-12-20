@@ -5,7 +5,7 @@
 (function (root) {
   "use strict";
 
-  const SECTIONS = ["home", "receipts", "shop", "kiosk", "app", "signin", "signup", "confirm"];
+  const SECTIONS = ["home", "tech", "receipts", "shop", "kiosk", "app", "signin", "signup", "confirm"];
   const NEEDS_SIGN_IN = ["receipts", "shop"];
   const ACCOUNT = ["signin", "signup", "confirm"];
 
