@@ -9,7 +9,8 @@ never reloads and the in-memory sign-in survives moving around. The top bar has 
 
 | Section | What it does |
 |---|---|
-| `#/home` | How Shred Print works; after sign-in, shortcuts to My receipts and My shop |
+| `#/home` | The problem (printing via WhatsApp today), how a print works (real screenshots), who can see what, honest limits; after sign-in, shortcuts to My receipts and My shop |
+| `#/tech` | Under the hood, for developers and judges: step-through architecture diagram, problems 07–18 with where each fix lives in the code, byte formats, built vs planned |
 | `#/signin`, `#/signup`, `#/confirm` | One account for everyone: sign in, or sign up → 6-digit email code → signed in automatically |
 | `#/receipts` | Enter a session ID, show its signed deletion receipt and check the signature in the browser (needs sign-in) |
 | `#/shop` | Register or edit your shop: name, address, Amazon Location map pin or typed coordinates (`POST /v1/kiosks/me`, needs sign-in) |
@@ -17,6 +18,8 @@ never reloads and the in-memory sign-in survives moving around. The top bar has 
 | `#/app` | Android app download (`downloads/shred-print-vault.apk`, test build) with its SHA-256 |
 
 `audit.html`, `shop.html` and `kiosk.html` only forward old links to their section.
+
+Animations live in `js/explainer.js` (scroll fade-ins, count-ups, the diagram stepper). The content is readable without it, and nothing moves when the OS "reduce motion" setting is on. Every claim on `#/home` and `#/tech` was checked against the code; features that are not built yet are labelled **Planned**. Keep it that way when editing.
 
 No document is uploaded, downloaded or printed anywhere in the portal (the only downloads are the two apps). Browser printing is left out on
 purpose: it goes through the OS print spooler, which can write the document to disk.

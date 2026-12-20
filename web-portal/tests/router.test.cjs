@@ -13,6 +13,7 @@ test("hashes map to sections", () => {
   assert.equal(router.parse("#/KIOSK"), "kiosk");
   assert.equal(router.parse("#/app?x=1"), "app");
   assert.equal(router.parse("#/signup/extra"), "signup");
+  assert.equal(router.parse("#/tech"), "tech");
 });
 
 test("unknown or empty hashes go home", () => {
@@ -29,7 +30,7 @@ test("hrefs are always one of ours", () => {
 test("only receipts and shop need sign-in; account screens are known", () => {
   assert.equal(router.needsSignIn("receipts"), true);
   assert.equal(router.needsSignIn("shop"), true);
-  for (const s of ["home", "kiosk", "app", "signin", "signup", "confirm"]) assert.equal(router.needsSignIn(s), false, s);
+  for (const s of ["home", "tech", "kiosk", "app", "signin", "signup", "confirm"]) assert.equal(router.needsSignIn(s), false, s);
   assert.equal(router.isAccount("signin"), true);
   assert.equal(router.isAccount("confirm"), true);
   assert.equal(router.isAccount("shop"), false);
