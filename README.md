@@ -2,6 +2,10 @@
 
 **Print a private document at any print shop, leave no copy behind, and get signed proof that it was destroyed.**
 
+[Website](https://main.d2qtfavwhps2oy.amplifyapp.com) · [Demo video](https://youtu.be/T-gUeYoaGgw) · [Android app](https://github.com/Placeholder-Devs/shred_print/releases/download/android-v1.0.0-p0/shred-print-vault.apk) · [Windows kiosk](https://github.com/Placeholder-Devs/shred_print/releases/download/kiosk-v1.0.0-p0/shredprint-kiosk.exe)
+
+[![Watch the 3-minute demo](docs/images/video-thumbnail.jpg)](https://youtu.be/T-gUeYoaGgw)
+
 Shred Print has three parts: an Android app that encrypts the document, a Windows kiosk app that prints it from
 locked memory, and an AWS backend that coordinates the print without ever seeing the document or its key. The code
 uses the working name *ZeroTrace* (`ZeroTraceStack`, `com.zerotrace.vault`, `zerotrace-core`).
@@ -46,6 +50,31 @@ a name. One print works like this:
 If the customer denies, the cloud copy is shredded within seconds. If nobody prints, the code expires after 60 seconds
 and the copy is shredded 15 seconds later. A code never works twice.
 
+## See it working
+
+![Approving on the phone, the page coming out of a real printer, and the kiosk after the wipe](docs/images/demo-real.jpg)
+
+From our demo: approving on the phone, the page coming out of a real printer, and the kiosk after the wipe.
+The full run is in the [demo video](https://youtu.be/T-gUeYoaGgw).
+
+<details>
+<summary>App and kiosk screenshots</summary>
+<br>
+<table>
+<tr>
+<td align="center"><img src="web-portal/img/walkthrough/phone-code.webp" width="230" alt="Phone showing the pickup code"><br><sub>Pickup code</sub></td>
+<td align="center"><img src="web-portal/img/walkthrough/phone-approve.webp" width="230" alt="Phone asking to approve one print"><br><sub>Approve 1 print</sub></td>
+<td align="center"><img src="web-portal/img/walkthrough/phone-receipt.webp" width="230" alt="Phone showing the signed receipt"><br><sub>Receipt</sub></td>
+</tr>
+</table>
+<table>
+<tr>
+<td align="center"><img src="web-portal/img/walkthrough/kiosk-printing.webp" width="400" alt="Kiosk printing from locked memory"><br><sub>Kiosk printing</sub></td>
+<td align="center"><img src="web-portal/img/walkthrough/kiosk-wiped.webp" width="400" alt="Kiosk showing memory overwritten with zeros"><br><sub>Kiosk after the wipe</sub></td>
+</tr>
+</table>
+</details>
+
 ## Who can see the document
 
 | | Shop kiosk | AWS cloud | Customer's phone |
@@ -74,6 +103,11 @@ and the verification steps are in [§7](#7-certificate-of-destruction-split-rece
 ---
 
 ## Architecture
+
+![Shred Print AWS architecture](docs/images/architecture.png)
+
+Every AWS service in the stack and what it does. There is also a [detailed version with every arrow
+labelled](docs/images/architecture-detailed.png). The simplified flow:
 
 ```mermaid
 flowchart LR
@@ -180,7 +214,9 @@ public app client ID), not secrets:
 | Cognito app client | `6n7nmdq66a8s62qfol0pmaf7q5` (public client, `USER_PASSWORD_AUTH` and SRP) |
 | Health check | `GET /health` → `{"status": "ok", "service": "zerotrace-api"}` |
 
-Downloads: the Android app from the web portal, and the Windows kiosk from the GitHub release `kiosk-v1.0.0`.
+Downloads: the [Android app](https://github.com/Placeholder-Devs/shred_print/releases/download/android-v1.0.0-p0/shred-print-vault.apk) (Android 8.0 or newer) and the [Windows kiosk](https://github.com/Placeholder-Devs/shred_print/releases/download/kiosk-v1.0.0-p0/shredprint-kiosk.exe) (Windows 10/11), both on
+[GitHub Releases](https://github.com/Placeholder-Devs/shred_print/releases) with checksums. The kiosk isn't code-signed yet, so if SmartScreen warns, click
+*More info → Run anyway*.
 
 ## Team
 
