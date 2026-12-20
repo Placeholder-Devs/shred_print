@@ -184,7 +184,7 @@ class ZeroTraceStack(cdk.Stack):
         )
 
         # Asymmetric KMS key that signs the split Certificate of Destruction
-        # (README §7). Only ShredderFn may sign; ApiFn may only read the public key.
+        # (docs/TECHNICAL_REFERENCE.md §7). Only ShredderFn may sign; ApiFn may only read the public key.
         receipt_key = kms.Key(
             self,
             "ReceiptSigningKey",

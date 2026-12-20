@@ -1,4 +1,4 @@
-// Receipt signature check (README section 7), in the browser with WebCrypto.
+// Receipt signature check (docs/TECHNICAL_REFERENCE.md section 7), in the browser with WebCrypto.
 //
 // 1. Remove signature_b64, write the rest as canonical JSON: keys sorted A->Z at
 //    every level, no spaces, UTF-8. Must match the backend byte for byte:

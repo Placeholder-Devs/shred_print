@@ -3,7 +3,7 @@
 
 Stores one circular geofence in the stack's Amazon Location Service collection:
 ID = the kiosk's Cognito sub, centre = the shop's coordinates, radius 200 m
-(README §4c). The kiosk's sub is printed by `cargo run -- login` (KIOSK_SUB=...).
+(docs/TECHNICAL_REFERENCE.md §4c). The kiosk's sub is printed by `cargo run -- login` (KIOSK_SUB=...).
 
 This changes AWS (one geofence): run it only with the stack owner's OK.
 Use the print shop's coordinates, never a person's home.

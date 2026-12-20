@@ -1,4 +1,4 @@
-"""KMS-signed split Certificate of Destruction (README §7).
+"""KMS-signed split Certificate of Destruction (docs/TECHNICAL_REFERENCE.md §7).
 
 The receipt keeps AWS's own proof (`cloud_proven`) apart from what the
 untrusted kiosk reported (`edge_attested`). It is signed with an asymmetric KMS

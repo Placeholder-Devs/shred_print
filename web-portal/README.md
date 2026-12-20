@@ -28,7 +28,7 @@ purpose: it goes through the OS print spooler, which can write the document to d
 
 | Setting | Meaning |
 |---|---|
-| `API_URL`, `USER_POOL_ID`, `CLIENT_ID`, `REGION` | Shared backend (root README, "Live deployment"). Public values. |
+| `API_URL`, `USER_POOL_ID`, `CLIENT_ID`, `REGION` | Shared backend (docs/TECHNICAL_REFERENCE.md, "Live deployment"). Public values. |
 | `USE_FAKE_DATA` | `true`: the audit page uses built-in sample receipts and never calls the API. `false`: real sign-in and real receipts. |
 | `KIOSK_DOWNLOAD_URL` | `https://` link to the kiosk app download. Empty = "Download coming soon". |
 | `MAP_STYLE_URL`, `MAP_API_KEY` | Amazon Location map for `#/shop`. The hosted site gets the key at deploy time; empty locally = coordinate boxes only, no map. |

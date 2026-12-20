@@ -1,4 +1,4 @@
-"""Location geofence lookup & legacy server-side check (README §3, §4c).
+"""Location geofence lookup & legacy server-side check (docs/TECHNICAL_REFERENCE.md §3, §4c).
 
 Preferred privacy-preserving endpoints (on-device geofencing, zero user GPS sent to AWS):
   GET /v1/kiosks/{kiosk_id}/geofence
