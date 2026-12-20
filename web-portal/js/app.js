@@ -40,6 +40,7 @@
     $("auth-signed-out").hidden = on;
     $("auth-signed-in").hidden = !on;
     $("header-user").textContent = user;
+    $("header-user").title = user ? "Signed in as " + user : "";
     $("home-signed-in").hidden = !on;
     $("home-user").textContent = user;
     document.querySelectorAll("[data-signed-in]").forEach(function (el) {

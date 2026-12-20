@@ -2011,3 +2011,31 @@ ol.checklist li::before {
 .auth-area .btn {
   white-space: nowrap;
 }
+/* Signed in on a laptop: "Signed in as" is read to screen readers but not shown, and a long
+   name is cut with an ellipsis (the full name is in its title), so the account stays top right. */
+@media (min-width: 1000px) {
+  .auth-area > span {
+    flex-wrap: nowrap;
+  }
+  .auth-user__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  #header-user {
+    display: inline-block;
+    max-width: 8em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+}
+@media (min-width: 1100px) {
+  #header-user {
+    max-width: 9em;
+  }
+}
