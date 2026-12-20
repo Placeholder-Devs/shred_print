@@ -2,9 +2,6 @@
 
 **Print a private document at any print shop, leave no copy behind, and get signed proof that it was destroyed.**
 
-Built for Winter Hacks 2026. The code still uses the working name *ZeroTrace* (`ZeroTraceStack`,
-`com.zerotrace.vault`, `zerotrace-core`).
-
 ---
 
 ## The problem
