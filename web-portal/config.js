@@ -3,7 +3,7 @@
 // Never put passwords, tokens or keys in this file.
 
 window.SHRED_PRINT_CONFIG = Object.freeze({
-  // Shared live backend (TEAM_SETUP.md section 2)
+  // Shared live backend (root README, "Live deployment")
   API_URL: "https://qgr8maghtj.execute-api.ap-south-1.amazonaws.com",
   USER_POOL_ID: "ap-south-1_VYLpCYh4F",
   CLIENT_ID: "6n7nmdq66a8s62qfol0pmaf7q5",
